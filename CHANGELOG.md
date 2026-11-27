@@ -50,6 +50,12 @@ A precision and protocol release. No new dependencies, subcommands, config keys 
   - README install commands use `curl -fLO`, so an HTTP 404 fails instead of silently saving an
     error page.
 
+### Release tooling
+
+- The Release workflow can also be started manually from `main` with a `tag` input. It checks that
+  the tag matches the `Cargo.toml` version and does not exist yet, then creates the tag together
+  with the release. Release notes now come from this CHANGELOG.
+
 ## [0.4.1] - 2026-11-27
 
 A convergence release: bug fixes and docs only. No new dependencies, subcommands or MCP tools.

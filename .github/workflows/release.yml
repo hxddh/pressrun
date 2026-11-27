@@ -1,19 +1,52 @@
 name: Release
 
+# Two equivalent entry points:
+# - push a `vX.Y.Z` tag: builds and publishes that tag;
+# - run manually (workflow_dispatch) from `main` with `tag: vX.Y.Z`: builds the dispatched commit and
+#   creates the tag together with the release (for environments that cannot push tags).
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create on the dispatched commit (must equal v<Cargo.toml version>)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
+  verify:
+    name: Verify release tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag format, Cargo.toml version and tag availability
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $RELEASE_TAG"; exit 1; }
+          CRATE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          [ "v${CRATE_VERSION}" = "$RELEASE_TAG" ] || { echo "Cargo.toml is ${CRATE_VERSION}, tag is ${RELEASE_TAG}"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "manual releases must run from main"; exit 1; }
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              echo "tag ${RELEASE_TAG} already exists"; exit 1
+            fi
+          fi
+
   build:
     name: Build (${{ matrix.target }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -50,7 +83,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="pressrun-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          STAGE="pressrun-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE/contrib/launchd"
           cp "target/${{ matrix.target }}/release/pressrun" "$STAGE/pressrun"
           strip "$STAGE/pressrun" || true
@@ -78,17 +111,28 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          awk -v hdr="## [${VERSION}]" 'index($0, hdr) == 1 {f=1; next} /^## \[/ {if (f) exit} f' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "See CHANGELOG.md." > notes.md; fi
+          cat notes.md
+
       - name: Generate SHA256SUMS & create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum pressrun-*.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" \
-            pressrun-*.tar.gz \
-            SHA256SUMS.txt \
-            --verify-tag \
-            --title "pressrun ${GITHUB_REF_NAME}" \
-            --generate-notes
+          (cd dist && sha256sum pressrun-*.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG_ARGS=(--target "$GITHUB_SHA")
+          else
+            TAG_ARGS=(--verify-tag)
+          fi
+          gh release create "$RELEASE_TAG" \
+            dist/pressrun-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            "${TAG_ARGS[@]}" \
+            --title "pressrun ${RELEASE_TAG}" \
+            --notes-file notes.md
