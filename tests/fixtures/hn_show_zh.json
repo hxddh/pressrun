@@ -1,0 +1,66 @@
+[
+  {
+    "id": 50658191,
+    "title": "fuck_data_brokers.py: 一键清除数据贩子记录",
+    "url": "https://github.com/gary23w/f-ck_data_brokers",
+    "time": 1795718241,
+    "by": "gary23w",
+    "score": 228,
+    "descendants": 46,
+    "type": "show",
+    "abstract": "这是一个无需依赖、完全免费的Python脚本，旨在帮助用户从数据贩子手中夺回隐私控制权。面对GPT-4时代数据收集规模的爆发式增长，手动清理已变得几乎不可能。该工具自动向600多家注册数据贩子发送法律合规的删除请求，全程在本地运行，确保你的敏感信息绝不外泄。你可以选择手动操作，或搭配AI助手自动化处理，甚至通过Agent Garrett服务实现全天候自动追踪。",
+    "quote": "他们利用AI为你建立档案，那就用AI让他们删除它。"
+  },
+  {
+    "id": 50656036,
+    "title": "Three Linux VMs: 浏览器内运行三个独立Linux虚拟机",
+    "url": "https://michidk.github.io/sidebyside/",
+    "time": 1795705206,
+    "by": "michidk",
+    "score": 128,
+    "descendants": 29,
+    "type": "show",
+    "abstract": "这是一个令人惊叹的技术演示，在单个浏览器标签页中同时运行三个独立的Linux虚拟机，每个虚拟机内部都启动了一个不同的浏览器。该项目利用WASM技术将完整的Linux内核编译运行，展示了浏览器前端计算能力的极限。尽管在安全性和软件渲染性能上存在争议，但它为开发者提供了一个在隔离环境中测试多浏览器兼容性的独特沙箱，无需安装任何本地软件即可体验。",
+    "quote": "在一个浏览器标签页中，同时运行三个独立的Linux虚拟机，每个都承载着不同的浏览器引擎。"
+  },
+  {
+    "id": 50655868,
+    "title": "themouseless.dev/vim: 4 年心血打造的 Vim 交互式学习指南",
+    "url": "http://themouseless.dev/vim/",
+    "time": 1795704262,
+    "by": "thanato0s",
+    "score": 113,
+    "descendants": 34,
+    "story_text": "I&#x27;m glad to announce that I&#x27;m releasing my new book, Learning to Play Vim.<p>When I started using Vim more than a decade ago, I wished there was a manual out there teaching how to use this fantastic editor step by step, beginning with the foundations up to more advanced features. Of course at the time I did the vimtutor, but it was too dense for me to remember much from it. I also read the entire Vim manual (`:help manual`), but I didn&#x27;t like it: it was too detailed in places (for example `02.8 Finding help` completely lost me for a while), and other features didn&#x27;t get the treatment they deserved.<p>So I decided to write my own Vim manual. It took me more than 4 years and 2987 focused pomodoros (1244 hours) of work to finally get it done!<p>The result:<p>- 21 chapters showing the most important Vim features step by step.<p>- 170 exercises with solutions.<p>- Many real-life examples to show how Vim can be used and configured for your own needs.<p>- The related Vim&#x27;s help pages to dig further into each feature.<p>Most configs are both written in Vimscript and Lua for Neovim users. This book explores the common features between Vim and Neovim, so don&#x27;t expect anything about Neovim-specific features (like treesitter or LSP for example).<p>- The landing page: <a href=\"https:&#x2F;&#x2F;themouseless.dev&#x2F;vim&#x2F;\" rel=\"nofollow\">https:&#x2F;&#x2F;themouseless.dev&#x2F;vim&#x2F;</a><p>- A sample of the book with the entire table of contents and the first three chapters covering most of the basics: <a href=\"https:&#x2F;&#x2F;themouseless.dev&#x2F;content&#x2F;learning_to_play_vim_sample.pdf\" rel=\"nofollow\">https:&#x2F;&#x2F;themouseless.dev&#x2F;content&#x2F;learning_to_play_vim_sample...</a>.<p>I wrote this with my bare hands, no LLM involved to spoil the fun.",
+    "type": "show",
+    "abstract": "我是 Matthieu，一位拥有 25 年编码经验的开发者。经过 4 年的精心打磨，我完成了这本独特的 Vim 手册。它摒弃了枯燥的理论，通过 170 个趣味练习带你循序渐进地掌握 Vim，让你彻底摆脱鼠标的束缚。本书专为希望提升效率、保持专注的开发者设计，从基础操作到高级定制，每一步都充满乐趣。无论你是否曾觉得 Vim 难以入门，这本书都能帮你轻松构建肌肉记忆，释放认知能量，享受纯键盘编码的极致流畅体验。",
+    "quote": "将双手留在键盘上不仅能节省认知能量，更能显著提升你的生产力，让编码变成一场纯粹的键盘交响乐。",
+    "image": "https://themouseless.dev/images/book_cover_mouseless_2_300.jpg"
+  },
+  {
+    "id": 50657070,
+    "title": "SimDrop: 在 Finder 侧边栏拖拽管理 iOS 模拟器",
+    "url": "https://github.com/rxliuli/sim-drop",
+    "time": 1795711898,
+    "by": "rxliuli",
+    "score": 42,
+    "descendants": 10,
+    "story_text": "Hi HN, I made a small macOS utility for my own iOS simulator workflow.<p>I kept running into two annoyances: getting config files in and out of a simulator is clunky (digging into CoreSimulator UUID folders or running simctl), and on the iPhone Duo simulator I couldn&#x27;t even drag and drop images onto the window at all.<p>SimDrop puts every running iOS simulator in Finder&#x27;s sidebar (under Locations) with two folders:<p>- Downloads&#x2F; (Files app &gt; On My iPhone &gt; Downloads)\n- Photos and Videos&#x2F; (the simulator&#x27;s Photos library)<p>Simulators appear when they boot and disappear when they shut down. Everything is also reachable from the terminal under ~&#x2F;Library&#x2F;CloudStorage&#x2F;SimDrop-SimDrop&#x2F;.<p>A couple of caveats up front:\n- Dragging moves files by default (same as iCloud Drive, because it uses File Provider on the startup volume)—hold Option to copy.\n- macOS 15+ and iOS simulators only (not physical devices).<p>It&#x27;s free, open source (GPL-3.0), signed and notarized, and installable via Homebrew:<p><pre><code>  brew install --cask rxliuli&#x2F;tap&#x2F;sim-drop\n</code></pre>\nJust sharing in case others run into the same friction—feedback or PRs welcome!",
+    "type": "show",
+    "abstract": "SimDrop 将正在运行的 iOS 模拟器直接集成到 macOS Finder 侧边栏，让开发者能像操作本地文件夹一样拖拽文件进出模拟器。它自动同步 Photos 和 Videos 库，支持将文件直接导入到 Files 应用的 Downloads 目录。无论是测试媒体导入还是快速配置测试数据，SimDrop 都提供了前所未有的便捷体验，彻底告别繁琐的命令行操作。",
+    "quote": "SimDrop 让正在运行的 iOS 模拟器出现在 Finder 侧边栏，你可以直接拖拽文件进出它们。"
+  },
+  {
+    "id": 50655639,
+    "title": "lip-dictation: 无声口型识别让Claude Code更懂你",
+    "url": "https://github.com/batanus/lip-dictation",
+    "time": 1795703108,
+    "by": "dima7711",
+    "score": 15,
+    "descendants": 2,
+    "type": "show",
+    "abstract": "lip-dictation 是一款为 Claude Code 打造的创新插件，让你无需开口说话，仅通过对着摄像头做口型即可输入指令。该工具利用本地运行的 Auto-AVSR 唇读模型，在保护隐私的前提下实现无声听写。无论是开放办公室、会议中还是深夜工作，你都能在不打扰他人的情况下与 AI 高效协作。虽然目前准确率仍有提升空间，但通过个性化训练模型，它能逐渐适应你的口型习惯，为开发者提供一种全新的交互体验。",
+    "quote": "唇读技术让无声的指令成为可能，在开放办公室、会议或深夜工作时，你无需开口也能让 Claude 听懂你的需求，同时确保没有任何音频或视频数据离开你的设备。",
+    "image": "https://github.com/batanus/lip-dictation/raw/main/docs/band.png"
+  }
+]

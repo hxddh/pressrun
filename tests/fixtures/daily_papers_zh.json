@@ -1,0 +1,864 @@
+[
+  {
+    "paper": {
+      "id": "2611.34849",
+      "authors": [
+        {
+          "_id": "6b07b4d30a42b5746a881904",
+          "user": {
+            "_id": "67bf084c621eed10e557626c",
+            "avatarUrl": "https://cdn-avatars.huggingface.co/v1/production/uploads/67bf084c621eed10e557626c/wIXIQwy-yRxi-g8ns61Fa.png",
+            "isPro": false,
+            "fullname": "YONGCHANG ZHANG",
+            "user": "YONGCHANG-ZHANG",
+            "type": "user",
+            "name": "YONGCHANG-ZHANG"
+          },
+          "name": "Yongchang Zhang",
+          "status": "claimed_verified",
+          "statusLastChangedAt": "2026-11-26T08:45:05.208Z",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a881905",
+          "name": "Jie Huang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a881906",
+          "name": "Yunhe Ni",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a881907",
+          "name": "Ningyu Zhou",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a881908",
+          "name": "Guangyu Zhao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a881909",
+          "name": "Ruixun Liu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a88190a",
+          "name": "Rui Huang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a88190b",
+          "name": "Yidi Wu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a88190c",
+          "name": "TianZe Zhang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a88190d",
+          "name": "Zixiang Jiang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a88190e",
+          "name": "Xiang Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a88190f",
+          "name": "Kevin Shen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b4d30a42b5746a881910",
+          "name": "Yiwu Zhong",
+          "hidden": false
+        }
+      ],
+      "publishedAt": "2026-11-25T00:00:00.000Z",
+      "submittedOnDailyAt": "2026-11-26T00:00:00.000Z",
+      "title": "Real2SimLab: A Unified Platform for Real-to-Simulation Transfer",
+      "submittedOnDailyBy": {
+        "_id": "65bda9874b5f8c270de11440",
+        "avatarUrl": "/avatars/cae5bd2153c0528cfd74733eb8b4df76.svg",
+        "isPro": false,
+        "fullname": "Huang Jie",
+        "user": "JadeHuang",
+        "type": "user",
+        "name": "JadeHuang"
+      },
+      "summary": "Real-to-simulation transfer, which builds simulations from real-world observations, has long been studied in research and industry. Recently, coding agents have become capable of generating simulation programs from video recordings, and several benchmarks have been proposed to evaluate them. However, each individual benchmark defines its own inputs, deliverables, and scoring pipeline. This leads to N times M integrations when evaluating N methods on M benchmarks. To this end, we present Real2SimLab, a unified platform for real-to-simulation transfer. It evaluates a method by running its written program and scoring the output simulation with the original scorer of each benchmark. Moreover, Real2SimLab provides a pipeline to create training data and reward annotations for real-to-simulation methods. Our pipeline carefully avoids data contamination by filtering out the video recordings that exist in benchmarks. For each video recording, a program is first produced, and then our pipeline computes its reward with the same code that Real2SimLab uses for evaluation. So far, it supports 47 coding agents and 5 non-agent methods on 6 benchmarks. Both the platform and Awesome-Real2Sim, our research map of nearly 300 real-to-simulation papers, are open source, and we invite the Real2SimHub community to build them together.",
+      "upvotes": 103,
+      "discussionId": "6b07b4d30a42b5746a881911",
+      "projectPage": "https://real2simhub.github.io",
+      "githubRepo": "https://github.com/Real2SimHub/Real2SimLab",
+      "githubRepoAddedBy": "user",
+      "githubStars": 21,
+      "organization": {
+        "_id": "6a07ff936781d8b803c28343",
+        "name": "PKU-VaLuE-Lab",
+        "fullname": "PKU-VaLuE-Lab",
+        "avatar": "https://cdn-avatars.huggingface.co/v1/production/uploads/62b4fe7ab25cb80fcf2ffd66/velgm3kH_oJ2b0aoapBBM.png"
+      }
+    },
+    "publishedAt": "2026-11-24T19:00:00.000Z",
+    "title": "Real2SimLab: A Unified Platform for Real-to-Simulation Transfer",
+    "summary": "Real-to-simulation transfer, which builds simulations from real-world observations, has long been studied in research and industry. Recently, coding agents have become capable of generating simulation programs from video recordings, and several benchmarks have been proposed to evaluate them. However, each individual benchmark defines its own inputs, deliverables, and scoring pipeline. This leads to N times M integrations when evaluating N methods on M benchmarks. To this end, we present Real2SimLab, a unified platform for real-to-simulation transfer. It evaluates a method by running its written program and scoring the output simulation with the original scorer of each benchmark. Moreover, Real2SimLab provides a pipeline to create training data and reward annotations for real-to-simulation methods. Our pipeline carefully avoids data contamination by filtering out the video recordings that exist in benchmarks. For each video recording, a program is first produced, and then our pipeline computes its reward with the same code that Real2SimLab uses for evaluation. So far, it supports 47 coding agents and 5 non-agent methods on 6 benchmarks. Both the platform and Awesome-Real2Sim, our research map of nearly 300 real-to-simulation papers, are open source, and we invite the Real2SimHub community to build them together.",
+    "thumbnail": "https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/2611.34849.png",
+    "numComments": 2,
+    "submittedBy": {
+      "_id": "65bda9874b5f8c270de11440",
+      "avatarUrl": "/avatars/cae5bd2153c0528cfd74733eb8b4df76.svg",
+      "fullname": "Huang Jie",
+      "name": "JadeHuang",
+      "type": "user",
+      "isPro": false,
+      "isHf": false,
+      "isHfAdmin": false,
+      "isMod": false,
+      "followerCount": 3,
+      "isUserFollowing": false
+    },
+    "organization": {
+      "_id": "6a07ff936781d8b803c28343",
+      "name": "PKU-VaLuE-Lab",
+      "fullname": "PKU-VaLuE-Lab",
+      "avatar": "https://cdn-avatars.huggingface.co/v1/production/uploads/62b4fe7ab25cb80fcf2ffd66/velgm3kH_oJ2b0aoapBBM.png"
+    },
+    "isAuthorParticipating": false,
+    "translatedTitle": "Real2SimLab：一个用于真实到仿真迁移的统一平台",
+    "translatedSummary": "真实到仿真迁移（Real-to-simulation transfer）旨在从真实世界观测构建仿真，近年来随着 coding agents 能够根据视频生成仿真程序而受到广泛关注。然而，现有基准测试各自定义输入、交付物和评分流程，导致评估 N 种方法于 M 个基准时产生 N 乘以 M 的集成复杂度。为此，本文提出 Real2SimLab，一个统一的真实到仿真迁移平台。该平台通过运行生成的程序并利用各基准原有的评分器对输出仿真进行评分，从而评估方法性能。此外，Real2SimLab 提供了一条创建训练数据和奖励标注的流水线，通过过滤已存在于基准中的视频记录来避免数据污染。对于每个视频记录，系统首先生成程序，然后使用与评估相同的代码计算其奖励。目前，该平台支持 47 种 coding agents 和 5 种非 agent 方法，覆盖 6 个基准。平台及包含近 300 篇相关论文的 Awesome-Real2Sim 研究地图均已开源，并邀请 Real2SimHub 社区共同建设。",
+    "quote": "Real2SimLab 通过运行生成的程序并利用各基准原有的评分器对输出仿真进行评分，从而统一评估方法性能，同时提供了一条避免数据污染的流水线来创建训练数据和奖励标注。"
+  },
+  {
+    "paper": {
+      "id": "2611.34575",
+      "authors": [
+        {
+          "_id": "6b07b8a10a42b5746a881951",
+          "name": "Med Team",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881952",
+          "name": "Ming Hu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881953",
+          "name": "Cheng Tang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881954",
+          "name": "Wei Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881955",
+          "name": "Rongbin Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881956",
+          "user": {
+            "_id": "671b88ca5123558840e02853",
+            "avatarUrl": "/avatars/6d02649357005f93cf169a75a24ea514.svg",
+            "isPro": false,
+            "fullname": "feilong",
+            "user": "FeilongTang",
+            "type": "user",
+            "name": "FeilongTang"
+          },
+          "name": "Feilong Tang",
+          "status": "claimed_verified",
+          "statusLastChangedAt": "2026-11-26T16:33:39.378Z",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881957",
+          "name": "Junru Hu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881958",
+          "name": "Hongze Zhu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881959",
+          "name": "Qiujuan Yan",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88195a",
+          "name": "Huanze Tang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88195b",
+          "name": "Shaocong Wei",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88195c",
+          "name": "Siyuan Yan",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88195d",
+          "name": "Min Cen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88195e",
+          "name": "Zhongxing Xu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88195f",
+          "name": "Zhonghua Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881960",
+          "name": "Lie Ju",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881961",
+          "name": "Zhen Yu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881962",
+          "name": "Wenjie Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881963",
+          "name": "Shiyan Su",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881964",
+          "name": "Jing Hao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881965",
+          "name": "Jingyong Liang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881966",
+          "name": "Diping Song",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881967",
+          "name": "Fang Yan",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881968",
+          "name": "Chenglong Ma",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881969",
+          "name": "Junzhi Ning",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88196a",
+          "name": "Haochen Xue",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88196b",
+          "name": "Zanting Ye",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88196c",
+          "name": "Chenrun Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88196d",
+          "name": "Jinjie Wei",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88196e",
+          "name": "Yi Xin",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88196f",
+          "name": "Jianghan Shen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881970",
+          "name": "Siqi Luo",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881971",
+          "name": "Jiyao Liu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881972",
+          "name": "Huidong Xie",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881973",
+          "name": "Jun Zhao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881974",
+          "name": "Rulin Zhou",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881975",
+          "name": "Longquan Jiang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881976",
+          "name": "Ziyan Huang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881977",
+          "name": "Ying Chen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881978",
+          "name": "Hanxiao Zhang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881979",
+          "name": "Junyang Wu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88197a",
+          "name": "Mouxiao Bian",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88197b",
+          "name": "Jiashi Lin",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88197c",
+          "name": "Chenyu Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88197d",
+          "name": "Qi Qin",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88197e",
+          "name": "Jie Huang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88197f",
+          "name": "Yiling Zhou",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881980",
+          "name": "Jiawei Chen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881981",
+          "name": "Kefan Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881982",
+          "name": "Jingjing Hua",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881983",
+          "name": "Yaoyu Liu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881984",
+          "name": "Huihui Xu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881985",
+          "name": "Tianbin Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881986",
+          "name": "Jin Ye",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881987",
+          "name": "Ziyang Chen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881988",
+          "name": "Shujian Gao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881989",
+          "name": "Zilin Lu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88198a",
+          "name": "Jiangtao Yan",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88198b",
+          "name": "Changkai Ji",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88198c",
+          "name": "Wenhao Tang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88198d",
+          "name": "Xinyi Zeng",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88198e",
+          "name": "Yuxing Chen",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88198f",
+          "name": "Hongwei Yang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881990",
+          "name": "Rongzhao Zhang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881991",
+          "name": "Jinru Ding",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881992",
+          "name": "Yingcheng Wu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881993",
+          "name": "Zhenfei Yin",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881994",
+          "name": "Jinzhe Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881995",
+          "name": "Lu Lu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881996",
+          "name": "Yun Zhong",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881997",
+          "name": "Zhishan Lin",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881998",
+          "name": "Bingli Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a881999",
+          "name": "Xiaohan Ren",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88199a",
+          "name": "Jianmin Qian",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88199b",
+          "name": "Penghao Zhao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88199c",
+          "name": "Zhongbo Tian",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88199d",
+          "name": "Zhenbang Zhou",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88199e",
+          "name": "Peiling Dai",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a88199f",
+          "name": "Mengjing Zhao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a0",
+          "name": "Jingyu Zheng",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a1",
+          "name": "Pinan Liu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a2",
+          "name": "Shiwei Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a3",
+          "name": "Victoria Mar",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a4",
+          "name": "Cristina Vico-Alonso",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a5",
+          "name": "Qiang Wu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a6",
+          "name": "Xianming Liu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a7",
+          "name": "Lingtong Huang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a8",
+          "name": "Dili Song",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819a9",
+          "name": "Minghui Zhang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819aa",
+          "name": "Wenlong Zhang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819ab",
+          "name": "Qipeng Guo",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819ac",
+          "name": "Yuqiang Li",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819ad",
+          "name": "Nanqing Dong",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819ae",
+          "name": "Yun Gu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819af",
+          "name": "Qi Duan",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b0",
+          "name": "Hongliang Ren",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b1",
+          "name": "Hongming Shan",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b2",
+          "name": "Yin Xie",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b3",
+          "name": "Xiang An",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b4",
+          "name": "Benyou Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b5",
+          "name": "Yueming Su",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b6",
+          "name": "Yefeng Zheng",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b7",
+          "name": "Zongyuan Ge",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b8",
+          "name": "Chun-Mei Feng",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819b9",
+          "name": "Jie Xu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819ba",
+          "name": "Yu Qiao",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819bb",
+          "name": "Junjun He",
+          "hidden": false
+        },
+        {
+          "_id": "6b07b8a10a42b5746a8819bc",
+          "name": "Yirong Chen",
+          "hidden": false
+        }
+      ],
+      "publishedAt": "2026-11-25T00:00:00.000Z",
+      "submittedOnDailyAt": "2026-11-26T00:00:00.000Z",
+      "title": "Sage-Med: Scaling Medical Multimodal Intelligence",
+      "submittedOnDailyBy": {
+        "_id": "625964cfac7b9f4ddcc19bb3",
+        "avatarUrl": "/avatars/f5ae61d34ef0e80dc46b49097167f90a.svg",
+        "isPro": true,
+        "fullname": "Ming Hu",
+        "user": "xioamiyh",
+        "type": "user",
+        "name": "xioamiyh"
+      },
+      "summary": "Establishing effective scaling laws for medical multimodal large language models (MLLMs) remains a persistent and fundamental challenge. Our systematic evaluation shows that existing medical MLLMs tend to underperform frontier general-purpose MLLMs across a range of medical tasks, while scaling model size primarily improves text capabilities rather than multimodal perception, and enabling reasoning modes fails to close this visual gap. To investigate how medical multimodal intelligence scales in practice, we introduce Sage-Med-Preview, a 35B-parameter medical multimodal model with 3B activated parameters, built by combining stage-specific curation over 322.7 million candidate records with a progressive training curriculum spanning medical pretraining, staged supervised fine-tuning, and adaptive reinforcement learning. Across this curriculum, progressive supervised refinement and adaptive reinforcement learning yield consistent stage-wise gains, substantially advancing both specialized visual understanding and medical language capabilities. Evaluated against 77 competing models across 238 clinical tasks spanning 61 public and 13 private multi-center benchmarks in more than 40 modalities, Sage-Med-Preview achieves an average score of 58.26% on the 31 public multimodal benchmarks. It outperforms the state-of-the-art open-source medical model Hulu-Med-235B-A22B at 50.99% and the general scientific model Intern-S2-Preview at 52.24%, and approaches the advanced proprietary model GPT-6.2-Sol across multiple tasks such as comprehensive multimodal understanding, report generation, and visual grounding. Although substantial challenges remain in complex medical reasoning and multi-step clinical workflows, this report provides empirical evidence, actionable data and training recipes, and a rigorous benchmark toward scalable clinical multimodal intelligence.",
+      "upvotes": 85,
+      "discussionId": "6b07b8a10a42b5746a8819bd",
+      "projectPage": "https://sage-med-preview.github.io/",
+      "githubRepo": "https://github.com/Sage-Med/Sage-Med-Preview",
+      "githubRepoAddedBy": "user",
+      "githubStars": 19,
+      "organization": {
+        "_id": "6a4fb75a1c66dbf208e7ddb6",
+        "name": "Shanghai-AI-Laboratory",
+        "fullname": "Shanghai AI Laboratory",
+        "avatar": "https://cdn-avatars.huggingface.co/v1/production/uploads/65cd955637be1841d0b75397/Rao_Kq6NMtTVfSqLUIR4k.webp"
+      }
+    },
+    "publishedAt": "2026-11-24T19:00:00.000Z",
+    "title": "Sage-Med: Scaling Medical Multimodal Intelligence",
+    "summary": "Establishing effective scaling laws for medical multimodal large language models (MLLMs) remains a persistent and fundamental challenge. Our systematic evaluation shows that existing medical MLLMs tend to underperform frontier general-purpose MLLMs across a range of medical tasks, while scaling model size primarily improves text capabilities rather than multimodal perception, and enabling reasoning modes fails to close this visual gap. To investigate how medical multimodal intelligence scales in practice, we introduce Sage-Med-Preview, a 35B-parameter medical multimodal model with 3B activated parameters, built by combining stage-specific curation over 322.7 million candidate records with a progressive training curriculum spanning medical pretraining, staged supervised fine-tuning, and adaptive reinforcement learning. Across this curriculum, progressive supervised refinement and adaptive reinforcement learning yield consistent stage-wise gains, substantially advancing both specialized visual understanding and medical language capabilities. Evaluated against 77 competing models across 238 clinical tasks spanning 61 public and 13 private multi-center benchmarks in more than 40 modalities, Sage-Med-Preview achieves an average score of 58.26% on the 31 public multimodal benchmarks. It outperforms the state-of-the-art open-source medical model Hulu-Med-235B-A22B at 50.99% and the general scientific model Intern-S2-Preview at 52.24%, and approaches the advanced proprietary model GPT-6.2-Sol across multiple tasks such as comprehensive multimodal understanding, report generation, and visual grounding. Although substantial challenges remain in complex medical reasoning and multi-step clinical workflows, this report provides empirical evidence, actionable data and training recipes, and a rigorous benchmark toward scalable clinical multimodal intelligence.",
+    "thumbnail": "https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/2611.34575.png",
+    "numComments": 1,
+    "submittedBy": {
+      "_id": "625964cfac7b9f4ddcc19bb3",
+      "avatarUrl": "/avatars/f5ae61d34ef0e80dc46b49097167f90a.svg",
+      "fullname": "Ming Hu",
+      "name": "xioamiyh",
+      "type": "user",
+      "isPro": true,
+      "isHf": false,
+      "isHfAdmin": false,
+      "isMod": false,
+      "followerCount": 5,
+      "isUserFollowing": false
+    },
+    "organization": {
+      "_id": "6a4fb75a1c66dbf208e7ddb6",
+      "name": "Shanghai-AI-Laboratory",
+      "fullname": "Shanghai AI Laboratory",
+      "avatar": "https://cdn-avatars.huggingface.co/v1/production/uploads/65cd955637be1841d0b75397/Rao_Kq6NMtTVfSqLUIR4k.webp"
+    },
+    "isAuthorParticipating": false,
+    "translatedTitle": "Sage-Med：扩展医疗多模态智能",
+    "translatedSummary": "为医疗多模态大语言模型（MLLMs）建立有效的扩展定律仍是一项根本性挑战。现有医疗 MLLMs 在多项任务中表现落后于通用前沿模型，且单纯扩大模型规模主要提升文本能力而非多模态感知。为此，我们推出了 Sage-Med-Preview，这是一个拥有 350 亿参数（30 亿激活参数）的医疗多模态模型。该模型通过结合对 3.227 亿候选记录的阶段性筛选，以及涵盖医疗预训练、分阶段监督微调（SFT）和自适应强化学习（RL）的渐进式训练课程构建而成。评估结果显示，Sage-Med-Preview 在 31 个公共多模态基准测试中平均得分 58.26%，优于开源模型 Hulu-Med-235B-A22B 和通用科学模型 Intern-S2-Preview，并在多项任务上接近专有模型 GPT-6.2-Sol。尽管复杂医疗推理仍具挑战，本研究为可扩展的临床多模态智能提供了实证数据、训练方法和严格基准。",
+    "quote": "跨整个课程，渐进式监督细化和自适应强化学习带来了持续的分阶段增益，显著提升了专用视觉理解和医疗语言能力。"
+  },
+  {
+    "paper": {
+      "id": "2611.34923",
+      "authors": [
+        {
+          "_id": "6b07dd220a42b5746a881b77",
+          "name": "Lianghui Zhu",
+          "hidden": false
+        },
+        {
+          "_id": "6b07dd220a42b5746a881b78",
+          "name": "Shijie Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07dd220a42b5746a881b79",
+          "name": "Xinggang Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07dd220a42b5746a881b7a",
+          "name": "Jinze Bai",
+          "hidden": false
+        },
+        {
+          "_id": "6b07dd220a42b5746a881b7b",
+          "name": "Bo Wang",
+          "hidden": false
+        },
+        {
+          "_id": "6b07dd220a42b5746a881b7c",
+          "name": "Xiang Bai",
+          "hidden": false
+        }
+      ],
+      "publishedAt": "2026-11-25T00:00:00.000Z",
+      "submittedOnDailyAt": "2026-11-26T00:00:00.000Z",
+      "title": "Mixture-of-Loops Transformer",
+      "submittedOnDailyBy": {
+        "_id": "643632c6a4bd75c62cc2d3b4",
+        "avatarUrl": "https://cdn-avatars.huggingface.co/v1/production/uploads/643632c6a4bd75c62cc2d3b4/rCqEb3_w54-QH2QSP2JhM.jpeg",
+        "isPro": false,
+        "fullname": "Lianghui Zhu",
+        "user": "LianghuiZhu",
+        "type": "user",
+        "name": "LianghuiZhu"
+      },
+      "summary": "Looped Transformers boost expressivity by reusing shared layers across loops, yet at the cost of efficiency. Pushing their expressivity-efficiency frontier requires rethinking the core mechanism connecting adjacent loops: What should be passed as a Transformer loops? We introduce Mixture-of-Loops Transformer (MoLT), whose Mixture-of-Loops Attention (MoLA) uses keys and values (KV) as memory for selective reuse across depths and loops. Under loop residual, MoLT-R retains the residual stream and reads local KV across loops for expressivity. Under loop KV, MoLT-KV instead restarts from embeddings and reads current-loop local KV with preceding-loop memory KV at earlier positions for efficiency. MoLT-KV eliminates same-position cross-loop dependence and, paired with loop forcing for parallel training, unlocks single-traversal Mixture-of-Loops (MoL) decoding beyond the training loop horizon. To balance efficiency and quality, we introduce U-shaped MoLT (U-MoLT), which separates memory construction from prediction readout and skips unused decoder traversals without changing predictions. In 400B-token pretraining, U-MoLT outperforms OLMo3 across 700M/1.5B dense and 3B MoE models, achieving 1.7x validation cross-entropy (CE) token efficiency at 700M while improving 3B MoE 10-domain perplexity by 0.75 and 10-task accuracy by 2.1 percentage points. In 100B-token continued pretraining of Qwen3.5-0.8B-Base, our U-MoLT adaptation lowers CE on all 11 domains over the matched baseline with 1.4x mean token efficiency. At inference, U-MoLT with MoL-Hybrid-2 matches non-looped OLMo3 latency at 996.6 vs. 1,000.6 ms on S-size (~113M) models. Code is available at https://github.com/hustvl/MoLT",
+      "upvotes": 60,
+      "discussionId": "6b07dd220a42b5746a881b7d",
+      "projectPage": "https://github.com/hustvl/MoLT",
+      "githubRepo": "https://github.com/hustvl/MoLT",
+      "githubRepoAddedBy": "user",
+      "ai_summary": "A Mixture-of-Loops Transformer reuses key-value memory across loops and depths, and its U-shaped variant improves pretraining efficiency and inference latency.",
+      "ai_keywords": [
+        "Looped Transformers",
+        "Mixture-of-Loops Transformer (MoLT)",
+        "Mixture-of-Loops Attention (MoLA)",
+        "keys and values (KV) memory",
+        "loop residual",
+        "MoLT-R",
+        "loop KV",
+        "MoLT-KV",
+        "loop forcing",
+        "parallel training",
+        "single-traversal Mixture-of-Loops (MoL) decoding",
+        "U-shaped MoLT (U-MoLT)",
+        "memory construction",
+        "prediction readout",
+        "decoder traversals",
+        "OLMo3",
+        "dense models",
+        "Mixture-of-Experts (MoE)",
+        "validation cross-entropy token efficiency",
+        "perplexity",
+        "continued pretraining",
+        "Qwen3.5-0.8B-Base",
+        "inference latency",
+        "MoL-Hybrid-2"
+      ],
+      "ai_summary_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "githubStars": 69,
+      "organization": {
+        "_id": "67d1140985ea0644e2f14b99",
+        "name": "ByteDance-Seed",
+        "fullname": "ByteDance Seed",
+        "avatar": "https://cdn-avatars.huggingface.co/v1/production/uploads/6535c9e88bde2fae19b6fb25/flkDUqd_YEuFsjeNET3r-.png"
+      }
+    },
+    "publishedAt": "2026-11-24T19:00:00.000Z",
+    "title": "Mixture-of-Loops Transformer",
+    "summary": "Looped Transformers boost expressivity by reusing shared layers across loops, yet at the cost of efficiency. Pushing their expressivity-efficiency frontier requires rethinking the core mechanism connecting adjacent loops: What should be passed as a Transformer loops? We introduce Mixture-of-Loops Transformer (MoLT), whose Mixture-of-Loops Attention (MoLA) uses keys and values (KV) as memory for selective reuse across depths and loops. Under loop residual, MoLT-R retains the residual stream and reads local KV across loops for expressivity. Under loop KV, MoLT-KV instead restarts from embeddings and reads current-loop local KV with preceding-loop memory KV at earlier positions for efficiency. MoLT-KV eliminates same-position cross-loop dependence and, paired with loop forcing for parallel training, unlocks single-traversal Mixture-of-Loops (MoL) decoding beyond the training loop horizon. To balance efficiency and quality, we introduce U-shaped MoLT (U-MoLT), which separates memory construction from prediction readout and skips unused decoder traversals without changing predictions. In 400B-token pretraining, U-MoLT outperforms OLMo3 across 700M/1.5B dense and 3B MoE models, achieving 1.7x validation cross-entropy (CE) token efficiency at 700M while improving 3B MoE 10-domain perplexity by 0.75 and 10-task accuracy by 2.1 percentage points. In 100B-token continued pretraining of Qwen3.5-0.8B-Base, our U-MoLT adaptation lowers CE on all 11 domains over the matched baseline with 1.4x mean token efficiency. At inference, U-MoLT with MoL-Hybrid-2 matches non-looped OLMo3 latency at 996.6 vs. 1,000.6 ms on S-size (~113M) models. Code is available at https://github.com/hustvl/MoLT",
+    "thumbnail": "https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/2611.34923.png",
+    "numComments": 1,
+    "submittedBy": {
+      "_id": "643632c6a4bd75c62cc2d3b4",
+      "avatarUrl": "https://cdn-avatars.huggingface.co/v1/production/uploads/643632c6a4bd75c62cc2d3b4/rCqEb3_w54-QH2QSP2JhM.jpeg",
+      "fullname": "Lianghui Zhu",
+      "name": "LianghuiZhu",
+      "type": "user",
+      "isPro": false,
+      "isHf": false,
+      "isHfAdmin": false,
+      "isMod": false,
+      "followerCount": 15,
+      "isUserFollowing": false
+    },
+    "organization": {
+      "_id": "67d1140985ea0644e2f14b99",
+      "name": "ByteDance-Seed",
+      "fullname": "ByteDance Seed",
+      "avatar": "https://cdn-avatars.huggingface.co/v1/production/uploads/6535c9e88bde2fae19b6fb25/flkDUqd_YEuFsjeNET3r-.png"
+    },
+    "isAuthorParticipating": false
+  }
+]

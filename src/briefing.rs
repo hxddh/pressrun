@@ -1,0 +1,736 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+use chrono::{NaiveDate, Utc};
+use sha2::{Digest, Sha256};
+
+use crate::client::ZeliClient;
+use crate::config::{AppConfig, TriageRules};
+use crate::db::{HydrationState, PaperRecord, Store, StoryRecord};
+use crate::error::Result;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Written,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum StoryBucket {
+    Focus = 1,
+    Controversy = 2,
+    FrontPage = 3,
+    Folded = 4,
+}
+
+impl StoryBucket {
+    pub fn from_i64(v: i64) -> Option<Self> {
+        match v {
+            1 => Some(Self::Focus),
+            2 => Some(Self::Controversy),
+            3 => Some(Self::FrontPage),
+            4 => Some(Self::Folded),
+            _ => None,
+        }
+    }
+}
+
+/// Tracks the SHA-256 of files written by `pressrun` itself so filesystem watchers never re-trigger in a loop.
+#[derive(Debug, Default)]
+pub struct SelfWriteGuard {
+    last_hashes: HashMap<String, String>,
+}
+
+impl SelfWriteGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_self_write(&self, path: &Path, content: &str) -> bool {
+        let key = path.to_string_lossy().to_string();
+        let digest = sha256_hex(content.as_bytes());
+        self.last_hashes
+            .get(&key)
+            .map(|prev| prev == &digest)
+            .unwrap_or(false)
+    }
+
+    pub fn record_write(&mut self, path: &Path, content: &str) {
+        let key = path.to_string_lossy().to_string();
+        self.last_hashes.insert(key, sha256_hex(content.as_bytes()));
+    }
+}
+
+/// Extracts `(YYYY-MM-DD)` from the H1 header `# Pressrun 活字晨报 · Hacker News (YYYY-MM-DD)` of an existing
+/// briefing file so `pressrun reconcile` always preserves the exact date currently displayed in that file.
+pub fn parse_briefing_header_date(md: &str) -> Option<String> {
+    let first_line = md.lines().find(|l| !l.trim().is_empty())?.trim();
+    if !first_line.starts_with("# Pressrun") {
+        return None;
+    }
+    let (_, after_open) = first_line.rsplit_once('(')?;
+    let candidate = after_open.strip_suffix(')')?.trim();
+    NaiveDate::parse_from_str(candidate, "%Y-%m-%d").ok()?;
+    Some(candidate.to_string())
+}
+
+pub fn parse_checkbox_states(md: &str) -> (HashSet<i64>, HashSet<i64>) {
+    let mut checked = HashSet::new();
+    let mut unchecked = HashSet::new();
+
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        let is_checked = if trimmed.starts_with("- [x] ")
+            || trimmed.starts_with("- [X] ")
+            || trimmed.starts_with("* [x] ")
+            || trimmed.starts_with("* [X] ")
+        {
+            Some(true)
+        } else if trimmed.starts_with("- [ ] ") || trimmed.starts_with("* [ ] ") {
+            Some(false)
+        } else {
+            None
+        };
+
+        if let Some(state) = is_checked {
+            if let Some((_, after)) = trimmed.split_once("#hn-") {
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse::<i64>() {
+                    if state {
+                        checked.insert(id);
+                    } else {
+                        unchecked.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    (checked, unchecked)
+}
+
+pub fn previous_date_str(date: &str) -> Option<String> {
+    let d = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
+    Some(
+        (d - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string(),
+    )
+}
+
+pub fn ensure_buckets_pinned(
+    store: &Store,
+    date: &str,
+    triage: &TriageRules,
+) -> Result<Vec<StoryRecord>> {
+    let mut stories = store.list_stories_for_date(date)?;
+    for s in &mut stories {
+        if s.pinned_bucket.is_none() {
+            let b = classify_story(s, triage) as i64;
+            store.pin_story_bucket(s.id, b)?;
+            s.pinned_bucket = Some(b);
+        }
+    }
+    Ok(stories)
+}
+
+pub fn load_morning_carryover(
+    store: &Store,
+    cfg: &AppConfig,
+    date: &str,
+    today_stories: &[StoryRecord],
+) -> Result<Option<(String, Vec<StoryRecord>)>> {
+    if today_stories.len() >= cfg.morning_min_stories {
+        return Ok(None);
+    }
+    let Some(prev_date) = previous_date_str(date) else {
+        return Ok(None);
+    };
+    let prev_all = ensure_buckets_pinned(store, &prev_date, &cfg.triage)?;
+    if prev_all.is_empty() {
+        return Ok(None);
+    }
+
+    let seen_today: HashSet<i64> = today_stories.iter().map(|s| s.id).collect();
+    let mut carryover: Vec<StoryRecord> = prev_all
+        .iter()
+        .filter(|s| {
+            !seen_today.contains(&s.id)
+                && matches!(
+                    s.pinned_bucket
+                        .and_then(StoryBucket::from_i64)
+                        .unwrap_or_else(|| classify_story(s, &cfg.triage)),
+                    StoryBucket::Focus | StoryBucket::Controversy
+                )
+        })
+        .cloned()
+        .collect();
+
+    if carryover.is_empty() {
+        carryover = prev_all
+            .into_iter()
+            .filter(|s| !seen_today.contains(&s.id))
+            .take(15)
+            .collect();
+    } else {
+        carryover.truncate(20);
+    }
+
+    if carryover.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((prev_date, carryover)))
+    }
+}
+
+fn apply_checkbox_text_to_store(
+    store: &Store,
+    client: Option<&ZeliClient>,
+    cfg: &AppConfig,
+    existing_md: &str,
+) -> Result<usize> {
+    let mut hydrated_count = 0usize;
+    let (checked, unchecked) = parse_checkbox_states(existing_md);
+    for id in unchecked {
+        store.set_user_checked(id, false)?;
+    }
+    for id in checked {
+        store.set_user_checked(id, true)?;
+        if let Some(cli) = client {
+            if let Some(rec) = store.get_story(id)? {
+                let needs_hydration =
+                    rec.comments_md.is_none() && rec.hydration_state != HydrationState::Sealed;
+                if needs_hydration
+                    && cli
+                        .hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false)
+                        .is_ok()
+                {
+                    hydrated_count += 1;
+                }
+            }
+        }
+    }
+    Ok(hydrated_count)
+}
+
+/// Captures `[x]` / `[ ]` checkbox edits from `md_path` into SQLite (and hydrates newly checked items)
+/// **without** rewriting `md_path`.
+pub fn ingest_briefing_checkboxes_only(
+    store: &Store,
+    client: Option<&ZeliClient>,
+    cfg: &AppConfig,
+    md_path: &Path,
+    guard: &SelfWriteGuard,
+) -> Result<usize> {
+    let existing = match fs::read_to_string(md_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    if guard.is_self_write(md_path, &existing) {
+        return Ok(0);
+    }
+    apply_checkbox_text_to_store(store, client, cfg, &existing)
+}
+
+/// Automatically retries comment hydration on previously checked (`user_checked = 1`) stories whose
+/// Zeli comments were still generating (`comments_md IS NULL`) when the user first checked them,
+/// fulfilling the inline placeholder promise even when `today.md` has not been edited again.
+pub fn hydrate_pending_checked_stories(
+    store: &Store,
+    client: &ZeliClient,
+    cfg: &AppConfig,
+) -> Result<usize> {
+    let now_ts = Utc::now().timestamp();
+    let pending_ids = store.list_pending_checked_story_ids(now_ts, 10)?;
+    let mut newly_ready = 0usize;
+    for id in pending_ids {
+        if client
+            .hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false)
+            .is_ok()
+            && store.get_story(id)?.and_then(|s| s.comments_md).is_some()
+        {
+            newly_ready += 1;
+        }
+    }
+    Ok(newly_ready)
+}
+
+pub fn reconcile_saved_bookmarks_file(
+    store: &Store,
+    cfg: &AppConfig,
+    guard: &mut SelfWriteGuard,
+) -> Result<()> {
+    let saved_path = cfg.saved_md_path();
+    let file_existed = match fs::read_to_string(&saved_path) {
+        Ok(existing) => {
+            if !guard.is_self_write(&saved_path, &existing) {
+                let (checked, unchecked) = parse_checkbox_states(&existing);
+                for id in unchecked {
+                    store.set_bookmarked(id, false)?;
+                }
+                for id in checked {
+                    store.set_bookmarked(id, true)?;
+                }
+            }
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+
+    let bookmarked = store.list_bookmarked_stories()?;
+    if !bookmarked.is_empty() || file_existed {
+        let md = render_saved_bookmarks_markdown(&bookmarked, &cfg.base_url);
+        atomic_write_if_changed(&saved_path, &md, guard)?;
+    }
+    Ok(())
+}
+
+pub fn reconcile_briefing_file(
+    store: &Store,
+    client: Option<&ZeliClient>,
+    cfg: &AppConfig,
+    fallback_date: &str,
+    md_path: &Path,
+    guard: &mut SelfWriteGuard,
+) -> Result<usize> {
+    let existing = match fs::read_to_string(md_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+
+    if guard.is_self_write(md_path, &existing) {
+        return Ok(0);
+    }
+
+    // Read once, parse header date if self-describing, and reconcile without double disk read!
+    let effective_date =
+        parse_briefing_header_date(&existing).unwrap_or_else(|| fallback_date.to_string());
+    let hydrated_count = apply_checkbox_text_to_store(store, client, cfg, &existing)?;
+    let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
+
+    let is_archive_file = md_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("archive");
+
+    let stories = ensure_buckets_pinned(store, &effective_date, &cfg.triage)?;
+    let carryover = if is_archive_file {
+        None
+    } else {
+        load_morning_carryover(store, cfg, &effective_date, &stories)?
+    };
+    let papers = if !is_archive_file && cfg.include_papers_in_briefing {
+        store.list_papers_for_date(&effective_date, 8)?
+    } else {
+        Vec::new()
+    };
+    let rendered = match carryover {
+        Some((ref prev_d, ref prev_list)) => render_briefing_full(
+            &effective_date,
+            &stories,
+            Some(prev_d.as_str()),
+            prev_list,
+            &papers,
+            &cfg.triage,
+            &cfg.base_url,
+        ),
+        None => render_briefing_full(
+            &effective_date,
+            &stories,
+            None,
+            &[],
+            &papers,
+            &cfg.triage,
+            &cfg.base_url,
+        ),
+    };
+    atomic_write_if_changed(md_path, &rendered, guard)?;
+    Ok(hydrated_count)
+}
+
+pub fn render_briefing_markdown(
+    date: &str,
+    stories: &[StoryRecord],
+    triage: &TriageRules,
+    base_url: &str,
+) -> String {
+    render_briefing_full(date, stories, None, &[], &[], triage, base_url)
+}
+
+pub fn render_briefing_with_carryover(
+    date: &str,
+    stories: &[StoryRecord],
+    carryover_date: Option<&str>,
+    carryover_stories: &[StoryRecord],
+    triage: &TriageRules,
+    base_url: &str,
+) -> String {
+    render_briefing_full(
+        date,
+        stories,
+        carryover_date,
+        carryover_stories,
+        &[],
+        triage,
+        base_url,
+    )
+}
+
+pub fn render_briefing_full(
+    date: &str,
+    stories: &[StoryRecord],
+    carryover_date: Option<&str>,
+    carryover_stories: &[StoryRecord],
+    papers: &[PaperRecord],
+    triage: &TriageRules,
+    base_url: &str,
+) -> String {
+    let base = base_url.trim_end_matches('/');
+    let mut focus = Vec::new();
+    let mut controversy = Vec::new();
+    let mut front_page = Vec::new();
+    let mut folded = Vec::new();
+
+    for s in stories {
+        let bucket = s
+            .pinned_bucket
+            .and_then(StoryBucket::from_i64)
+            .unwrap_or_else(|| classify_story(s, triage));
+        match bucket {
+            StoryBucket::Folded => folded.push((s, bucket)),
+            StoryBucket::Focus => focus.push((s, bucket)),
+            StoryBucket::Controversy => controversy.push((s, bucket)),
+            StoryBucket::FrontPage => front_page.push((s, bucket)),
+        }
+    }
+
+    let mut out = String::with_capacity((stories.len() + carryover_stories.len()) * 640 + 512);
+    out.push_str(&format!("# Pressrun 活字晨报 · Hacker News ({date})\n\n"));
+    out.push_str(&format!(
+        "> 今日收录 {} 篇 · 焦点 {} · 激辩 {} · 常规 {} · 折叠 {}",
+        stories.len(),
+        focus.len(),
+        controversy.len(),
+        front_page.len(),
+        folded.len()
+    ));
+    if let Some(prev_d) = carryover_date.filter(|_| !carryover_stories.is_empty()) {
+        out.push_str(&format!(
+            " · 附 {prev_d} 晨间延续 {} 篇",
+            carryover_stories.len()
+        ));
+    }
+    if !papers.is_empty() {
+        out.push_str(&format!(" · 每日论文 {} 篇", papers.len()));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n\n"
+    ));
+
+    if !focus.is_empty() {
+        out.push_str("## 焦点深读 · Focus\n\n");
+        for (s, b) in &focus {
+            render_story_block(&mut out, s, *b, triage, base);
+        }
+    }
+
+    if !controversy.is_empty() {
+        out.push_str("## 社区激辩 · High Controversy\n\n");
+        for (s, b) in &controversy {
+            render_story_block(&mut out, s, *b, triage, base);
+        }
+    }
+
+    if !front_page.is_empty() {
+        out.push_str("## 全榜定版 · Front Page\n\n");
+        for (s, b) in &front_page {
+            render_story_block(&mut out, s, *b, triage, base);
+        }
+    }
+
+    if !papers.is_empty() {
+        out.push_str(&format!(
+            "<details>\n<summary>每日高赞 AI 工程论文 · Daily Papers（{} 篇，优先附开源仓库）</summary>\n\n",
+            papers.len()
+        ));
+        for p in papers {
+            let title = p.title_zh.as_deref().unwrap_or(&p.title_en);
+            let author_tag = if p.author_participating {
+                " · `作者参与答疑`"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- **{}** (`arXiv:{}` · 👍 {}{})",
+                title, p.paper_id, p.upvotes, author_tag
+            ));
+            if let Some(ref repo) = p.github_repo {
+                out.push_str(&format!(" · [GitHub]({repo})"));
+            }
+            if let Some(ref page) = p.project_page {
+                out.push_str(&format!(" · [Project]({page})"));
+            }
+            out.push_str(&format!(
+                " · [arXiv](https://arxiv.org/abs/{})\n",
+                p.paper_id
+            ));
+            if let Some(sum) = p
+                .summary_zh
+                .as_deref()
+                .or(p.summary_en.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                let flat = sum.replace('\n', " ");
+                let mut iter = flat.trim().chars();
+                let snippet: String = iter.by_ref().take(180).collect();
+                let ellipsis = if iter.next().is_some() { "…" } else { "" };
+                out.push_str(&format!("  > {snippet}{ellipsis}\n"));
+            }
+        }
+        out.push_str("\n</details>\n\n");
+    }
+
+    if !folded.is_empty() {
+        out.push_str(&format!(
+            "<details>\n<summary>已折叠泛社区快讯（{} 篇）</summary>\n\n",
+            folded.len()
+        ));
+        for (s, b) in &folded {
+            render_story_block(&mut out, s, *b, triage, base);
+        }
+        out.push_str("</details>\n\n");
+    }
+
+    if let Some(prev_d) = carryover_date.filter(|_| !carryover_stories.is_empty()) {
+        out.push_str(&format!("## 昨日封板余温 · 24h 晨间延续 ({prev_d})\n\n"));
+        for s in carryover_stories {
+            let b = s
+                .pinned_bucket
+                .and_then(StoryBucket::from_i64)
+                .unwrap_or_else(|| classify_story(s, triage));
+            render_story_block(&mut out, s, b, triage, base);
+        }
+    }
+
+    out
+}
+
+pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let mut out = String::with_capacity(stories.len() * 480 + 256);
+    out.push_str("# Pressrun 永久收藏夹 · Saved Reading Ledger\n\n");
+    out.push_str(&format!(
+        "> 共收藏 {} 篇（在 `today.md` 中勾选展开长评即自动沉淀至此；在 `today.md` 中取消勾选仅折叠评论不会丢失收藏。若需移出收藏夹，将下方 `[x]` 改为 `[ ]` 保存即可。）\n\n",
+        stories.len()
+    ));
+
+    for s in stories {
+        let hn_url = format!("https://news.ycombinator.com/item?id={}", s.id);
+        let zeli_url = format!("{base}/zh/story/{}", s.id);
+        out.push_str(&format!(
+            "## {} (`{}`)\n\n",
+            s.display_title_zh(),
+            s.first_seen_date
+        ));
+        out.push_str(&format!(
+            "- [x] 已收藏 #hn-{} · ▲ {} · 💬 {}",
+            s.id, s.score, s.comments_count
+        ));
+        if let Some(ref u) = s.orig_url {
+            let dom = s.orig_domain.as_deref().unwrap_or("link");
+            out.push_str(&format!(" · [原文 ({dom})]({u})"));
+        }
+        out.push_str(&format!(
+            " · [HN 讨论]({hn_url}) · [Zeli 摘要]({zeli_url})\n\n"
+        ));
+        let summary = s.display_summary();
+        if !summary.is_empty() {
+            out.push_str(summary);
+            out.push_str("\n\n");
+        }
+        if let Some(ref q) = s.key_quote {
+            out.push_str(&format!("> **Key quote:** {q}\n\n"));
+        }
+    }
+    out
+}
+
+fn render_story_block(
+    out: &mut String,
+    s: &StoryRecord,
+    placed_bucket: StoryBucket,
+    triage: &TriageRules,
+    base: &str,
+) {
+    let slot_badge = if s.edition_slot == 0 {
+        " `[Show HN 雷达]`".to_string()
+    } else if s.edition_slot > 1 {
+        format!(" `[印次 #{}]`", s.edition_slot)
+    } else {
+        String::new()
+    };
+
+    let saved_badge = if s.bookmarked && !s.user_checked {
+        " · `★ 已入收藏夹`"
+    } else {
+        ""
+    };
+
+    out.push_str(&format!("### {}{}\n\n", s.display_title_zh(), slot_badge));
+
+    if let (Some(en), Some(zh)) = (&s.title_en, &s.title_zh) {
+        if en != zh {
+            out.push_str(&format!("*Original: {en}*\n\n"));
+        }
+    }
+
+    let hn_url = format!("https://news.ycombinator.com/item?id={}", s.id);
+    let zeli_url = format!("{base}/zh/story/{}", s.id);
+
+    let heated_later = placed_bucket != StoryBucket::Controversy
+        && s.comments_count >= triage.controversy_min_comments
+        && s.controversy_ratio() >= triage.controversy_ratio_threshold;
+    let heat_tag = if heated_later {
+        " · `激辩升温`"
+    } else {
+        ""
+    };
+
+    out.push_str(&format!(
+        "▲ {} · 💬 {}{}{}",
+        s.score, s.comments_count, heat_tag, saved_badge
+    ));
+    if let Some(ref u) = s.orig_url {
+        let dom = s.orig_domain.as_deref().unwrap_or("link");
+        out.push_str(&format!(" · [原文 ({dom})]({u})"));
+    }
+    out.push_str(&format!(
+        " · [HN 讨论]({hn_url}) · [Zeli 摘要]({zeli_url})\n\n"
+    ));
+
+    let summary = s.display_summary();
+    if !summary.is_empty() {
+        out.push_str(summary);
+        out.push_str("\n\n");
+    }
+
+    let check_mark = if s.user_checked { "x" } else { " " };
+    out.push_str(&format!(
+        "- [{check_mark}] 展开社区高赞长评 #hn-{}\n\n",
+        s.id
+    ));
+
+    if s.user_checked {
+        out.push_str("<details open>\n<summary>精选金句与社区高赞长评（via Zeli）</summary>\n\n");
+        if let Some(ref q) = s.key_quote {
+            out.push_str(&format!("> **Key quote:** {q}\n\n"));
+        }
+        if let Some(ref c_md) = s.comments_md {
+            out.push_str(c_md);
+            out.push('\n');
+        } else {
+            out.push_str("*（该帖社区长评译文尚在异步生成中，后续刷新将自动补齐；可先点击上方 HN 讨论查看实时原帖。）*\n");
+        }
+        out.push_str("\n</details>\n\n");
+    }
+}
+
+pub fn classify_story(s: &StoryRecord, triage: &TriageRules) -> StoryBucket {
+    let text = format!(
+        "{} {} {} {}",
+        s.title_en.as_deref().unwrap_or(""),
+        s.title_zh.as_deref().unwrap_or(""),
+        s.summary_en.as_deref().unwrap_or(""),
+        s.summary_zh.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    let domain = s.orig_domain.as_deref().unwrap_or("").to_lowercase();
+
+    if triage
+        .fold_keywords
+        .iter()
+        .any(|k| text.contains(&k.to_lowercase()))
+    {
+        return StoryBucket::Folded;
+    }
+
+    if triage
+        .focus_domains
+        .iter()
+        .any(|d| domain.contains(&d.to_lowercase()))
+        || triage
+            .focus_keywords
+            .iter()
+            .any(|k| contains_keyword(&text, &k.to_lowercase()))
+    {
+        return StoryBucket::Focus;
+    }
+
+    if s.comments_count >= triage.controversy_min_comments
+        && s.controversy_ratio() >= triage.controversy_ratio_threshold
+    {
+        return StoryBucket::Controversy;
+    }
+
+    StoryBucket::FrontPage
+}
+
+fn contains_keyword(haystack: &str, needle: &str) -> bool {
+    if needle.is_ascii() && needle.chars().all(|c| c.is_ascii_alphabetic()) && needle.len() <= 4 {
+        haystack
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == needle)
+    } else {
+        haystack.contains(needle)
+    }
+}
+
+pub fn atomic_write_if_changed(
+    path: &Path,
+    content: &str,
+    guard: &mut SelfWriteGuard,
+) -> Result<WriteOutcome> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if sha256_hex(existing.as_bytes()) == sha256_hex(content.as_bytes()) {
+            guard.record_write(path, content);
+            return Ok(WriteOutcome::Unchanged);
+        }
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("briefing.md");
+    let tmp_path = parent.join(format!(".{fname}.pressrun.tmp"));
+
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    guard.record_write(path, content);
+    Ok(WriteOutcome::Written)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}

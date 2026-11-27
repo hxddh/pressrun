@@ -1,0 +1,754 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use notify::{RecursiveMode, Watcher};
+use serde_json::json;
+
+use pressrun::briefing::{
+    atomic_write_if_changed, ensure_buckets_pinned, hydrate_pending_checked_stories,
+    ingest_briefing_checkboxes_only, load_morning_carryover, parse_briefing_header_date,
+    previous_date_str, reconcile_briefing_file, reconcile_saved_bookmarks_file,
+    render_briefing_full, render_briefing_markdown, SelfWriteGuard,
+};
+use pressrun::client::ZeliClient;
+use pressrun::config::{AppConfig, APP_NAME, DEFAULT_LAUNCHD_LABEL};
+use pressrun::daemon::{
+    ensure_stdio_append_mode, install_shutdown_signal_handlers, is_relevant_briefing_event,
+    is_shutdown_requested, probe_active_daemon_pid, rotate_logs_if_needed, DaemonLock,
+    SyncScheduler,
+};
+use pressrun::db::Store;
+use pressrun::error::Result;
+use pressrun::launchd::{default_launch_agent_plist_path, render_launchd_plist, LaunchdSpec};
+use pressrun::mcp::{build_recent_radar_report, build_skeptic_audit_report, serve_mcp_stdio};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pressrun",
+    version,
+    about = "Movable-type Hacker News Markdown digest daemon and Skeptic MCP server"
+)]
+struct Cli {
+    /// Path to optional TOML config file
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Override SQLite data directory
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Override Markdown briefings output directory
+    #[arg(long, global = true)]
+    briefings_dir: Option<PathBuf>,
+
+    /// Override upstream Zeli base URL
+    #[arg(long, global = true)]
+    base_url: Option<String>,
+
+    /// Override HTTP User-Agent
+    #[arg(long, global = true)]
+    user_agent: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Sync bilingual digests, write slot-pinned today.md, and optionally watch for checkbox edits
+    Sync {
+        /// Sync a specific YYYY-MM-DD archive date instead of rolling latest.md
+        #[arg(long)]
+        date: Option<String>,
+
+        /// Backfill the past N UTC days of immutable bilingual digests (rate-limited)
+        #[arg(long, default_value_t = 0)]
+        backfill_days: u32,
+
+        /// Also sync Show HN and HuggingFace Daily Papers radar feeds
+        #[arg(long)]
+        with_radar: bool,
+
+        /// Bypass local minimum poll interval cache check
+        #[arg(long)]
+        force: bool,
+
+        /// Stay running: acquire exclusive lock, watch today.md & saved.md, and refresh with backoff
+        #[arg(long)]
+        watch: bool,
+
+        /// Poll interval in seconds when `--watch` is enabled (minimum 900s)
+        #[arg(long, default_value_t = 3600)]
+        interval_secs: u64,
+    },
+
+    /// Reconcile `[x]` checkbox edits in today.md (or `--file`) once and hydrate checked stories
+    Reconcile {
+        /// Optional target Markdown file to reconcile (defaults to `today.md`)
+        #[arg(long)]
+        file: Option<PathBuf>,
+
+        /// Optional date override (auto-detected from the file's H1 `(YYYY-MM-DD)` header by default)
+        #[arg(long)]
+        date: Option<String>,
+    },
+
+    /// Run a Skeptic audit from the terminal (mirrors the MCP `hn_skeptic_audit` tool)
+    Audit {
+        /// Library, service, domain, repo slug, or CVE to audit
+        subject: String,
+
+        /// Lookback window in days
+        #[arg(long, default_value_t = 180)]
+        days: u32,
+
+        /// Disable on-demand network hydration & live Algolia calls (uses offline SQLite & cached Algolia only)
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// Query recent Show HN / ratioed threads / HuggingFace daily papers (mirrors `hn_recent_radar`)
+    Radar {
+        /// Optional topic filter
+        #[arg(long)]
+        topic: Option<String>,
+
+        /// Filter category: all, show, papers, or ratioed
+        #[arg(long, default_value = "all")]
+        kind: String,
+
+        /// Lookback window in days
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
+
+    /// Inspect daemon health, SQLite archive coverage, hydration states, bookmarks, and log sizes
+    #[command(visible_alias = "doctor")]
+    Status {
+        /// Output machine-readable JSON diagnostics
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Prune cold unbookmarked stories, papers, and stale Algolia cache older than `--keep-days`
+    Prune {
+        /// Retain at least the past N days of unbookmarked archives (minimum 7 days; bookmarked items are kept forever)
+        #[arg(long, default_value_t = 90)]
+        keep_days: u32,
+    },
+
+    /// Start the JSON-RPC 2.0 MCP server over stdio (supports both NDJSON and Content-Length framing)
+    Mcp {
+        /// Disable on-demand network hydration & live Algolia calls inside MCP tools
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// Generate or install a macOS `launchd` LaunchAgent plist with resolved absolute paths
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    /// Print a ready-to-load macOS LaunchAgent `.plist` to stdout
+    PrintPlist {
+        /// Reverse-DNS launchd label
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+
+        /// Explicit binary path (defaults to current executable path)
+        #[arg(long)]
+        bin_path: Option<PathBuf>,
+
+        /// Poll interval in seconds (minimum 900s)
+        #[arg(long, default_value_t = 3600)]
+        interval_secs: u64,
+
+        /// Enable `--with-radar` in the background daemon
+        #[arg(long, default_value_t = true)]
+        with_radar: bool,
+    },
+
+    /// Write the LaunchAgent `.plist` to `~/Library/LaunchAgents/<label>.plist` (or `--output`)
+    InstallLaunchd {
+        /// Reverse-DNS launchd label
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+
+        /// Explicit binary path (defaults to current executable path)
+        #[arg(long)]
+        bin_path: Option<PathBuf>,
+
+        /// Custom output `.plist` destination path
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Poll interval in seconds (minimum 900s)
+        #[arg(long, default_value_t = 3600)]
+        interval_secs: u64,
+
+        /// Enable `--with-radar` in the background daemon
+        #[arg(long, default_value_t = true)]
+        with_radar: bool,
+    },
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("{APP_NAME} error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg_file_opt = cli.config.clone();
+    let mut cfg = AppConfig::load(cli.config.as_deref())?;
+
+    if let Some(d) = cli.data_dir {
+        cfg.data_dir = d;
+    }
+    if let Some(b) = cli.briefings_dir {
+        cfg.briefings_dir = b;
+    }
+    if let Some(u) = cli.base_url {
+        cfg.base_url = u.trim_end_matches('/').to_string();
+    }
+    if let Some(ua) = cli.user_agent {
+        cfg.user_agent = ua;
+    }
+    cfg.validate_user_agent()?;
+
+    if let Commands::Service { action } = cli.command {
+        return handle_service_command(action, &cfg, cfg_file_opt);
+    }
+
+    let mut store = Store::open(&cfg.db_path())?;
+
+    match cli.command {
+        Commands::Sync {
+            date,
+            backfill_days,
+            with_radar,
+            force,
+            watch,
+            interval_secs,
+        } => {
+            let _daemon_lock = if watch {
+                ensure_stdio_append_mode();
+                install_shutdown_signal_handlers();
+                let _ = rotate_logs_if_needed(&cfg.default_log_dir(), cfg.max_log_bytes);
+                Some(DaemonLock::acquire(&cfg.daemon_lock_path())?)
+            } else {
+                None
+            };
+
+            let client = ZeliClient::new(&cfg)?;
+            let mut guard = SelfWriteGuard::new();
+
+            if backfill_days > 0 {
+                let today = Utc::now().date_naive();
+                for offset in 1..=backfill_days {
+                    let d = (today - chrono::Duration::days(i64::from(offset)))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    let _ = client.sync_day(&mut store, &cfg, Some(&d), force)?;
+                    let stories = ensure_buckets_pinned(&store, &d, &cfg.triage)?;
+                    if !stories.is_empty() {
+                        let md = render_briefing_markdown(&d, &stories, &cfg.triage, &cfg.base_url);
+                        atomic_write_if_changed(&cfg.archive_md_path(&d), &md, &mut guard)?;
+                    }
+                    if cfg.backfill_delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(cfg.backfill_delay_ms));
+                    }
+                }
+            }
+
+            if watch {
+                run_watch_loop(
+                    &mut store,
+                    &client,
+                    &cfg,
+                    date.as_deref(),
+                    with_radar,
+                    force,
+                    interval_secs.max(900),
+                    &mut guard,
+                )?;
+            } else {
+                let active_date = sync_and_render_once(
+                    &mut store,
+                    &client,
+                    &cfg,
+                    date.as_deref(),
+                    with_radar,
+                    force,
+                    &mut guard,
+                )?;
+                eprintln!(
+                    "[{APP_NAME}] synced {active_date} -> {}",
+                    cfg.today_md_path().display()
+                );
+            }
+        }
+        Commands::Reconcile { file, date } => {
+            let client = ZeliClient::new(&cfg)?;
+            let mut guard = SelfWriteGuard::new();
+            let target_path = file.unwrap_or_else(|| cfg.today_md_path());
+            let fallback_d = match date {
+                Some(explicit) => explicit,
+                None => fs::read_to_string(&target_path)
+                    .ok()
+                    .and_then(|s| parse_briefing_header_date(&s))
+                    .or_else(|| store.latest_digest_story_date().ok().flatten())
+                    .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string()),
+            };
+            let hydrated = reconcile_briefing_file(
+                &store,
+                Some(&client),
+                &cfg,
+                &fallback_d,
+                &target_path,
+                &mut guard,
+            )?;
+            let _ = reconcile_saved_bookmarks_file(&store, &cfg, &mut guard);
+            eprintln!(
+                "[{APP_NAME}] reconciled {} & saved.md (hydrated {hydrated} stories)",
+                target_path.display()
+            );
+        }
+        Commands::Audit {
+            subject,
+            days,
+            offline,
+        } => {
+            let client = if offline {
+                None
+            } else {
+                Some(ZeliClient::new(&cfg)?)
+            };
+            let report = build_skeptic_audit_report(&store, client.as_ref(), &cfg, &subject, days)?;
+            println!("{report}");
+        }
+        Commands::Radar { topic, kind, days } => {
+            let report = build_recent_radar_report(&store, &cfg, topic.as_deref(), &kind, days)?;
+            println!("{report}");
+        }
+        Commands::Status { json: as_json } => {
+            print_status_report(&store, &cfg, as_json)?;
+        }
+        Commands::Prune { keep_days } => {
+            let stats = store.prune_old_records(keep_days, Utc::now().timestamp())?;
+            println!(
+                "[{APP_NAME} prune] kept last {} days (plus all bookmarked items): deleted {} stories, {} digest flags, {} papers, {} stale Algolia cache entries",
+                keep_days.max(7),
+                stats.stories_deleted,
+                stats.digests_deleted,
+                stats.papers_deleted,
+                stats.algolia_cache_deleted
+            );
+        }
+        Commands::Mcp { offline } => {
+            let client = if offline {
+                None
+            } else {
+                Some(ZeliClient::new(&cfg)?)
+            };
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            serve_mcp_stdio(stdin.lock(), stdout.lock(), &store, client.as_ref(), &cfg)?;
+        }
+        Commands::Service { .. } => unreachable!(),
+    }
+
+    Ok(())
+}
+
+fn print_status_report(store: &Store, cfg: &AppConfig, as_json: bool) -> Result<()> {
+    let diag = store.collect_diagnostics()?;
+    let daemon_state = probe_active_daemon_pid(&cfg.daemon_lock_path());
+    let db_bytes = fs::metadata(cfg.db_path()).map(|m| m.len()).unwrap_or(0);
+    let today_exists = cfg.today_md_path().exists();
+    let saved_exists = cfg.saved_md_path().exists();
+    let archive_count = count_files_with_ext(&cfg.briefings_dir.join("archive"), "md");
+    let log_dir = cfg.default_log_dir();
+    let log_bytes = dir_total_bytes(&log_dir);
+    let now_ts = Utc::now().timestamp();
+
+    if as_json {
+        let payload = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "daemon_running": daemon_state.is_some(),
+            "daemon_pid": daemon_state.flatten(),
+            "db_path": cfg.db_path(),
+            "db_bytes": db_bytes,
+            "today_md_path": cfg.today_md_path(),
+            "today_md_exists": today_exists,
+            "saved_md_path": cfg.saved_md_path(),
+            "saved_md_exists": saved_exists,
+            "archive_files_count": archive_count,
+            "log_dir": log_dir,
+            "log_bytes": log_bytes,
+            "max_log_bytes": cfg.max_log_bytes,
+            "store": diag,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    let daemon_str = match daemon_state {
+        Some(Some(pid)) => format!("running (PID {pid})"),
+        Some(None) => "running (lock held)".to_string(),
+        None => "stopped".to_string(),
+    };
+
+    println!(
+        "# pressrun v{} Status & Diagnostics\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("- Daemon (`--watch`):  {daemon_str}");
+    println!(
+        "- SQLite WAL Store:    {} ({:.1} KiB)",
+        cfg.db_path().display(),
+        (db_bytes as f64) / 1024.0
+    );
+    println!(
+        "- Archive Coverage:    {} stories ({} bilingual) · range: {} .. {}",
+        diag.total_stories,
+        diag.bilingual_stories,
+        diag.oldest_story_date.as_deref().unwrap_or("none"),
+        diag.latest_story_date.as_deref().unwrap_or("none")
+    );
+    println!(
+        "- Hydration Breakdown: DigestOnly={} · SummaryReady={} · Sealed={}",
+        diag.digest_only_stories, diag.summary_ready_stories, diag.sealed_stories
+    );
+    println!(
+        "- Saved & Radar:       Bookmarked={} · DailyPapers={} · AlgoliaCache={}",
+        diag.bookmarked_stories, diag.total_papers, diag.algolia_cache_entries
+    );
+    println!(
+        "- Briefings Workspace: today.md={} · saved.md={} · archive/*.md={}",
+        if today_exists { "present" } else { "missing" },
+        if saved_exists { "present" } else { "none" },
+        archive_count
+    );
+    println!(
+        "- Daemon Logs:         {} ({:.1} KiB / cap {:.1} KiB)",
+        log_dir.display(),
+        (log_bytes as f64) / 1024.0,
+        (cfg.max_log_bytes as f64) / 1024.0
+    );
+
+    if !diag.endpoints.is_empty() {
+        println!("\n## Upstream Poll State");
+        for ep in &diag.endpoints {
+            let age_mins = ((now_ts - ep.last_fetched_at).max(0)) / 60;
+            let date_note = ep
+                .last_digest_date
+                .as_deref()
+                .map(|d| format!(" · edition={d}"))
+                .unwrap_or_default();
+            println!(
+                "- `{}`: {}m ago{}{}",
+                ep.endpoint,
+                age_mins,
+                date_note,
+                ep.etag
+                    .as_deref()
+                    .map(|e| format!(" · etag={e}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn count_files_with_ext(dir: &Path, ext: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some(ext))
+        .count()
+}
+
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn handle_service_command(
+    action: ServiceAction,
+    cfg: &AppConfig,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    match action {
+        ServiceAction::PrintPlist {
+            label,
+            bin_path,
+            interval_secs,
+            with_radar,
+        } => {
+            let resolved_bin = match bin_path {
+                Some(p) => p,
+                None => std::env::current_exe()?,
+            };
+            let spec = LaunchdSpec {
+                label,
+                bin_path: resolved_bin,
+                data_dir: cfg.data_dir.clone(),
+                briefings_dir: cfg.briefings_dir.clone(),
+                log_dir: cfg.default_log_dir(),
+                config_path,
+                interval_secs,
+                with_radar,
+            };
+            print!("{}", render_launchd_plist(&spec));
+        }
+        ServiceAction::InstallLaunchd {
+            label,
+            bin_path,
+            output,
+            interval_secs,
+            with_radar,
+        } => {
+            let resolved_bin = match bin_path {
+                Some(p) => p,
+                None => std::env::current_exe()?,
+            };
+            let log_dir = cfg.default_log_dir();
+            fs::create_dir_all(&cfg.data_dir)?;
+            fs::create_dir_all(&cfg.briefings_dir)?;
+            fs::create_dir_all(&log_dir)?;
+
+            let dest = output.unwrap_or_else(|| default_launch_agent_plist_path(&label));
+            let spec = LaunchdSpec {
+                label: label.clone(),
+                bin_path: resolved_bin,
+                data_dir: cfg.data_dir.clone(),
+                briefings_dir: cfg.briefings_dir.clone(),
+                log_dir,
+                config_path,
+                interval_secs,
+                with_radar,
+            };
+            let plist_xml = render_launchd_plist(&spec);
+            let mut guard = SelfWriteGuard::new();
+            atomic_write_if_changed(&dest, &plist_xml, &mut guard)?;
+
+            eprintln!("[{APP_NAME}] wrote LaunchAgent plist to {}", dest.display());
+            eprintln!("Load & start on macOS:");
+            eprintln!("  launchctl bootstrap gui/$(id -u) \"{}\"", dest.display());
+            eprintln!("  launchctl kickstart -k gui/$(id -u)/{label}");
+            eprintln!("Unload:");
+            eprintln!("  launchctl bootout gui/$(id -u) \"{}\"", dest.display());
+        }
+    }
+    Ok(())
+}
+
+fn sync_and_render_once(
+    store: &mut Store,
+    client: &ZeliClient,
+    cfg: &AppConfig,
+    target_date: Option<&str>,
+    with_radar: bool,
+    force: bool,
+    guard: &mut SelfWriteGuard,
+) -> Result<String> {
+    let today_path = cfg.today_md_path();
+    let _ = ingest_briefing_checkboxes_only(store, Some(client), cfg, &today_path, guard)?;
+
+    let resolved_date = client.sync_day(store, cfg, target_date, force)?;
+    if with_radar {
+        client.sync_radar_feeds(store, cfg, force)?;
+    }
+
+    // Automatically backfill any previously checked `[x]` stories whose Zeli comments just finished generating!
+    let _ = hydrate_pending_checked_stories(store, client, cfg)?;
+    let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
+
+    let stories = ensure_buckets_pinned(store, &resolved_date, &cfg.triage)?;
+
+    if stories.len() < cfg.morning_min_stories {
+        if let Some(prev_d) = previous_date_str(&resolved_date) {
+            if store.list_stories_for_date(&prev_d)?.is_empty() {
+                if let Err(e) = client.sync_day(store, cfg, Some(&prev_d), false) {
+                    eprintln!("[{APP_NAME}] carryover sync warning for {prev_d}: {e}");
+                }
+            }
+        }
+    }
+
+    let carryover = load_morning_carryover(store, cfg, &resolved_date, &stories)?;
+    let papers = if cfg.include_papers_in_briefing {
+        store.list_papers_for_date(&resolved_date, 8)?
+    } else {
+        Vec::new()
+    };
+    let today_md = match carryover {
+        Some((ref prev_d, ref prev_list)) => render_briefing_full(
+            &resolved_date,
+            &stories,
+            Some(prev_d.as_str()),
+            prev_list,
+            &papers,
+            &cfg.triage,
+            &cfg.base_url,
+        ),
+        None => render_briefing_full(
+            &resolved_date,
+            &stories,
+            None,
+            &[],
+            &papers,
+            &cfg.triage,
+            &cfg.base_url,
+        ),
+    };
+    atomic_write_if_changed(&today_path, &today_md, guard)?;
+
+    let archive_md = render_briefing_markdown(&resolved_date, &stories, &cfg.triage, &cfg.base_url);
+    atomic_write_if_changed(&cfg.archive_md_path(&resolved_date), &archive_md, guard)?;
+    Ok(resolved_date)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_watch_loop(
+    store: &mut Store,
+    client: &ZeliClient,
+    cfg: &AppConfig,
+    initial_date: Option<&str>,
+    with_radar: bool,
+    initial_force: bool,
+    interval_secs: u64,
+    guard: &mut SelfWriteGuard,
+) -> Result<()> {
+    fs::create_dir_all(&cfg.briefings_dir)?;
+
+    let now_wall = Utc::now().timestamp();
+    let mut scheduler = SyncScheduler::new(interval_secs, now_wall);
+    let mut active_date = store
+        .latest_digest_story_date()?
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+
+    match sync_and_render_once(
+        store,
+        client,
+        cfg,
+        initial_date,
+        with_radar,
+        initial_force,
+        guard,
+    ) {
+        Ok(d) => {
+            let cur_utc = Utc::now().format("%Y-%m-%d").to_string();
+            active_date = d.clone();
+            scheduler.record_sync_for_day(Utc::now().timestamp(), &cur_utc, &d);
+            eprintln!(
+                "[{APP_NAME}] synced {active_date} -> {}",
+                cfg.today_md_path().display()
+            );
+        }
+        Err(e) => {
+            let retry_in = scheduler.record_failure(Utc::now().timestamp());
+            eprintln!("[{APP_NAME} watch] initial sync deferred ({e}); retrying in {retry_in}s");
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })
+    .map_err(|e| pressrun::error::PressrunError::Io(io::Error::other(e.to_string())))?;
+
+    watcher
+        .watch(&cfg.briefings_dir, RecursiveMode::NonRecursive)
+        .map_err(|e| pressrun::error::PressrunError::Io(io::Error::other(e.to_string())))?;
+
+    let today_path = cfg.today_md_path();
+    let saved_path = cfg.saved_md_path();
+
+    loop {
+        if is_shutdown_requested() {
+            store.checkpoint_wal();
+            eprintln!("[{APP_NAME} watch] shutdown signal received; WAL checkpointed cleanly");
+            break;
+        }
+
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Ok(event)) => {
+                let touched_today = is_relevant_briefing_event(&event, &today_path);
+                let touched_saved = is_relevant_briefing_event(&event, &saved_path);
+                if touched_today || touched_saved {
+                    thread::sleep(Duration::from_millis(60));
+                    while rx.try_recv().is_ok() {}
+                    if touched_saved {
+                        if let Err(e) = reconcile_saved_bookmarks_file(store, cfg, guard) {
+                            eprintln!("[{APP_NAME} watch] saved.md reconcile warning: {e}");
+                        }
+                    }
+                    if let Err(e) = reconcile_briefing_file(
+                        store,
+                        Some(client),
+                        cfg,
+                        &active_date,
+                        &today_path,
+                        guard,
+                    ) {
+                        eprintln!("[{APP_NAME} watch] today.md reconcile warning: {e}");
+                    }
+                }
+            }
+            Ok(Err(e)) => eprintln!("[{APP_NAME} watch] notify warning: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if is_shutdown_requested() {
+            store.checkpoint_wal();
+            eprintln!("[{APP_NAME} watch] shutdown signal received; WAL checkpointed cleanly");
+            break;
+        }
+
+        let now_ts = Utc::now().timestamp();
+        let current_utc_day = Utc::now().format("%Y-%m-%d").to_string();
+
+        if scheduler.should_sync(now_ts, initial_date, &current_utc_day, &active_date) {
+            let _ = rotate_logs_if_needed(&cfg.default_log_dir(), cfg.max_log_bytes);
+            match sync_and_render_once(store, client, cfg, initial_date, with_radar, false, guard) {
+                Ok(d) => {
+                    active_date = d.clone();
+                    scheduler.record_sync_for_day(Utc::now().timestamp(), &current_utc_day, &d);
+                }
+                Err(e) => {
+                    let retry_in = scheduler.record_failure(Utc::now().timestamp());
+                    eprintln!(
+                        "[{APP_NAME} watch] sync error (attempt #{}): {e}; retrying in {retry_in}s",
+                        scheduler.consecutive_failures()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

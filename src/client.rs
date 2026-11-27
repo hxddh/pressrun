@@ -1,0 +1,360 @@
+use std::io::Read;
+use std::time::Duration;
+
+use chrono::Utc;
+
+use crate::config::AppConfig;
+use crate::db::{HydrationState, Store};
+use crate::error::{PressrunError, Result};
+use crate::parser::{
+    parse_daily_papers_json, parse_digest_md, parse_hn_content_json, parse_story_md,
+};
+
+pub const MAX_HTTP_BODY_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchOutcome {
+    Ok { body: String, etag: Option<String> },
+    NotModified,
+    NotFound,
+}
+
+/// Reads an HTTP body up to `max_bytes` into raw bytes BEFORE UTF-8 validation so an oversized
+/// response sliced mid-codepoint always reports a clear byte-cap error instead of a bogus UTF-8 error.
+pub fn read_bounded_utf8_body<R: Read>(reader: R, max_bytes: u64, url: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| PressrunError::Http(format!("Failed reading body from {url}: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(PressrunError::Http(format!(
+            "Response from {url} exceeded {max_bytes} bytes cap"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| PressrunError::Http(format!("Invalid UTF-8 body from {url}: {e}")))
+}
+
+/// Connection-pooled HTTP client loading OS native root certificates once at startup and reusing
+/// HTTP/1.1 Keep-Alive TLS sessions across Zeli and Algolia requests.
+#[derive(Clone)]
+pub struct ZeliClient {
+    base_url: String,
+    user_agent: String,
+    fast_timeout_ms: u64,
+    sync_agent: ureq::Agent,
+    fast_agent: ureq::Agent,
+}
+
+impl ZeliClient {
+    pub fn new(cfg: &AppConfig) -> Result<Self> {
+        cfg.validate_user_agent()?;
+        let sync_ms = cfg.sync_timeout_ms.max(500);
+        let fast_ms = cfg.mcp_hydration_timeout_ms.max(250);
+
+        let sync_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(sync_ms))
+            .timeout_read(Duration::from_millis(sync_ms))
+            .timeout(Duration::from_millis(sync_ms.saturating_add(500)))
+            .build();
+
+        let fast_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(fast_ms))
+            .timeout_read(Duration::from_millis(fast_ms))
+            .timeout(Duration::from_millis(fast_ms.saturating_add(400)))
+            .build();
+
+        Ok(Self {
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            user_agent: cfg.user_agent.clone(),
+            fast_timeout_ms: fast_ms,
+            sync_agent,
+            fast_agent,
+        })
+    }
+
+    pub fn fast_agent(&self) -> &ureq::Agent {
+        &self.fast_agent
+    }
+
+    fn agent_for_timeout(&self, timeout_ms: u64) -> &ureq::Agent {
+        if timeout_ms <= self.fast_timeout_ms {
+            &self.fast_agent
+        } else {
+            &self.sync_agent
+        }
+    }
+
+    pub fn fetch_path(
+        &self,
+        path: &str,
+        if_none_match: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<FetchOutcome> {
+        let url = format!("{}{}", self.base_url, path);
+        let agent = self.agent_for_timeout(timeout_ms);
+
+        let mut req = agent.get(&url).set("User-Agent", &self.user_agent);
+        if let Some(tag) = if_none_match {
+            if !tag.is_empty() {
+                req = req.set("If-None-Match", tag);
+            }
+        }
+
+        match req.call() {
+            Ok(resp) => {
+                if resp.status() == 304 {
+                    return Ok(FetchOutcome::NotModified);
+                }
+                let etag = resp.header("ETag").map(ToString::to_string);
+                let body = read_bounded_utf8_body(resp.into_reader(), MAX_HTTP_BODY_BYTES, &url)?;
+                Ok(FetchOutcome::Ok { body, etag })
+            }
+            Err(ureq::Error::Status(304, _)) => Ok(FetchOutcome::NotModified),
+            Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::NotFound),
+            Err(ureq::Error::Status(code, resp)) => {
+                let mut raw = Vec::new();
+                let _ = resp.into_reader().take(512).read_to_end(&mut raw);
+                let snippet = String::from_utf8_lossy(&raw);
+                Err(PressrunError::Http(format!(
+                    "HTTP {code} from {url}: {}",
+                    snippet.chars().take(120).collect::<String>()
+                )))
+            }
+            Err(ureq::Error::Transport(t)) => Err(PressrunError::Http(format!(
+                "Transport error on {url}: {t}"
+            ))),
+        }
+    }
+
+    pub fn sync_day(
+        &self,
+        store: &mut Store,
+        cfg: &AppConfig,
+        target_date: Option<&str>,
+        force: bool,
+    ) -> Result<String> {
+        let now_ts = Utc::now().timestamp();
+        let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+
+        if let Some(date) = target_date.filter(|d| *d != today_utc) {
+            let immutable = date < today_utc.as_str();
+            let existing_max = store.current_max_digest_slot(date)?;
+            let en_done = store.is_any_digest_synced(date, "en")?;
+            let zh_done = store.is_any_digest_synced(date, "zh")?;
+            // Reuse current slot when completing a partially synced historical date
+            let slot = if existing_max >= 1 && (en_done ^ zh_done) {
+                existing_max
+            } else {
+                existing_max + 1
+            };
+
+            for (lang, path) in [
+                ("en", format!("/digest/{date}.md")),
+                ("zh", format!("/zh/digest/{date}.md")),
+            ] {
+                if !force && store.is_immutable_digest_synced(date, lang)? {
+                    continue;
+                }
+                if let FetchOutcome::Ok { body, .. } =
+                    self.fetch_path(&path, None, cfg.sync_timeout_ms)?
+                {
+                    let parsed = parse_digest_md(&body)?;
+                    store.ingest_digest_entries(date, lang, &parsed.entries, slot, now_ts)?;
+                    store.mark_digest_synced(
+                        date,
+                        lang,
+                        immutable,
+                        parsed.entries.len(),
+                        now_ts,
+                    )?;
+                }
+            }
+            return Ok(date.to_string());
+        }
+
+        let mut resolved_date: Option<String> = None;
+        let next_today_slot = store.next_edition_slot(&today_utc)?;
+
+        for (lang, path) in [("en", "/digest/latest.md"), ("zh", "/zh/digest/latest.md")] {
+            let state = store.get_endpoint_state(path)?;
+            let prev_etag = if force {
+                None
+            } else {
+                state.as_ref().and_then(|(_, etag, _)| etag.as_deref())
+            };
+            let prev_date = state.as_ref().and_then(|(_, _, d)| d.clone());
+
+            let min_interval = if prev_date.as_deref() == Some(today_utc.as_str()) {
+                3600
+            } else {
+                300
+            };
+
+            if !force {
+                if let Some((last_ts, _, _)) = state {
+                    if now_ts - last_ts < min_interval {
+                        if resolved_date.is_none() {
+                            resolved_date = prev_date;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            match self.fetch_path(path, prev_etag, cfg.sync_timeout_ms)? {
+                FetchOutcome::Ok { body, etag } => {
+                    let parsed = parse_digest_md(&body)?;
+                    let feed_date = parsed.date.unwrap_or_else(|| today_utc.clone());
+                    let cur_max = store.current_max_digest_slot(&feed_date)?;
+
+                    // If this locale hasn't synced `feed_date` yet while the sibling locale already
+                    // established `cur_max >= 1` (either earlier in this loop or before a transient
+                    // retry), join `cur_max` instead of inflating `[印次 #2]`!
+                    let actual_slot =
+                        if prev_date.as_deref() != Some(feed_date.as_str()) && cur_max >= 1 {
+                            cur_max
+                        } else if feed_date == today_utc {
+                            next_today_slot
+                        } else {
+                            cur_max + 1
+                        };
+
+                    store.ingest_digest_entries(
+                        &feed_date,
+                        lang,
+                        &parsed.entries,
+                        actual_slot,
+                        now_ts,
+                    )?;
+                    store.record_endpoint_poll_with_date(
+                        path,
+                        etag.as_deref(),
+                        Some(&feed_date),
+                        now_ts,
+                    )?;
+                    resolved_date = Some(feed_date);
+                }
+                FetchOutcome::NotModified => {
+                    store.record_endpoint_poll_with_date(
+                        path,
+                        prev_etag,
+                        prev_date.as_deref(),
+                        now_ts,
+                    )?;
+                    if resolved_date.is_none() {
+                        resolved_date = prev_date;
+                    }
+                }
+                FetchOutcome::NotFound => {}
+            }
+        }
+
+        if let Some(d) = resolved_date {
+            return Ok(d);
+        }
+        if !store.list_stories_for_date(&today_utc)?.is_empty() {
+            return Ok(today_utc);
+        }
+        Ok(store.latest_digest_story_date()?.unwrap_or(today_utc))
+    }
+
+    pub fn sync_radar_feeds(&self, store: &mut Store, cfg: &AppConfig, force: bool) -> Result<()> {
+        let now_ts = Utc::now().timestamp();
+        let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+
+        let show_path = "/api/hn-content?type=show&locale=zh";
+        if force || store.should_poll_endpoint(show_path, 900, now_ts)? {
+            let prev_etag = if force {
+                None
+            } else {
+                store.get_endpoint_state(show_path)?.and_then(|(_, e, _)| e)
+            };
+            match self.fetch_path(show_path, prev_etag.as_deref(), cfg.sync_timeout_ms)? {
+                FetchOutcome::Ok { body, etag } => {
+                    let items = parse_hn_content_json(&body)?;
+                    store.ingest_hn_json_items(&today_utc, &items, now_ts)?;
+                    store.record_endpoint_poll(show_path, etag.as_deref(), now_ts)?;
+                }
+                FetchOutcome::NotModified => {
+                    store.record_endpoint_poll(show_path, prev_etag.as_deref(), now_ts)?;
+                }
+                FetchOutcome::NotFound => {}
+            }
+        }
+
+        let papers_path = "/api/daily-papers-content?locale=zh";
+        if force || store.should_poll_endpoint(papers_path, 3600, now_ts)? {
+            let prev_etag = if force {
+                None
+            } else {
+                store
+                    .get_endpoint_state(papers_path)?
+                    .and_then(|(_, e, _)| e)
+            };
+            match self.fetch_path(papers_path, prev_etag.as_deref(), cfg.sync_timeout_ms)? {
+                FetchOutcome::Ok { body, etag } => {
+                    let papers = parse_daily_papers_json(&body)?;
+                    store.ingest_papers(&today_utc, &papers, now_ts)?;
+                    store.record_endpoint_poll(papers_path, etag.as_deref(), now_ts)?;
+                }
+                FetchOutcome::NotModified => {
+                    store.record_endpoint_poll(papers_path, prev_etag.as_deref(), now_ts)?;
+                }
+                FetchOutcome::NotFound => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hydrate_story(
+        &self,
+        store: &Store,
+        story_id: i64,
+        timeout_ms: u64,
+        mature_hours: i64,
+        force: bool,
+    ) -> Result<HydrationState> {
+        let now_ts = Utc::now().timestamp();
+        let existing = store.get_story(story_id)?;
+
+        if let Some(ref rec) = existing {
+            if !force {
+                if rec.hydration_state == HydrationState::Sealed {
+                    return Ok(HydrationState::Sealed);
+                }
+                if now_ts < rec.next_retry_at {
+                    return Ok(rec.hydration_state);
+                }
+            }
+        }
+
+        let prev_etag = if force {
+            None
+        } else {
+            existing.as_ref().and_then(|r| r.etag.as_deref())
+        };
+        let path = format!("/zh/story/{story_id}.md");
+
+        match self.fetch_path(&path, prev_etag, timeout_ms)? {
+            FetchOutcome::Ok { body, etag } => {
+                let parsed = parse_story_md(&body)?;
+                store.apply_story_detail(&parsed, etag.as_deref(), mature_hours, now_ts)
+            }
+            FetchOutcome::NotModified => {
+                store.record_story_not_modified(story_id, mature_hours, now_ts)?;
+                Ok(store
+                    .get_story(story_id)?
+                    .map(|s| s.hydration_state)
+                    .unwrap_or(HydrationState::DigestOnly))
+            }
+            FetchOutcome::NotFound => {
+                store.record_story_404_backoff(story_id, 900, now_ts)?;
+                Ok(existing
+                    .map(|s| s.hydration_state)
+                    .unwrap_or(HydrationState::DigestOnly))
+            }
+        }
+    }
+}

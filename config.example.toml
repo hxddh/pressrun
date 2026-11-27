@@ -1,0 +1,25 @@
+# Optional configuration for `pressrun` (v0.4.0)
+# Default location: ~/.config/pressrun/config.toml
+
+base_url = "https://zeli.app"
+algolia_base_url = "https://hn.algolia.com"
+algolia_fallback = true
+include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
+user_agent = "pressrun/0.4.0 (+https://zeli.app/docs)"
+mcp_hydration_timeout_ms = 2500
+sync_timeout_ms = 15000
+mature_hours = 36
+backfill_delay_ms = 650
+morning_min_stories = 15
+max_log_bytes = 5242880 # 5 MiB O_APPEND-safe copytruncate cap
+
+[triage]
+focus_keywords = [
+  "rust", "golang", "zig", "s3", "object storage", "sqlite", "postgres",
+  "linux", "kernel", "ebpf", "wasm", "agent", "mcp", "compiler",
+  "filesystem", "self-hosting", "自托管", "内核", "编译器", "存储",
+]
+focus_domains = ["github.com", "arxiv.org", "openwall.com", "lwn.net"]
+fold_keywords = ["happy thanksgiving", "thanksgiving 快乐", "merry christmas"]
+controversy_ratio_threshold = 0.60
+controversy_min_comments = 30
