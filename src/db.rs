@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::algolia::AlgoliaLongTailBundle;
@@ -412,14 +412,14 @@ impl Store {
     }
 
     pub fn ingest_digest_entries(
-        &mut self,
+        &self,
         date: &str,
         lang: &str,
         entries: &[DigestEntry],
         edition_slot: i64,
         now_ts: i64,
     ) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         let mut new_count = 0usize;
 
         for e in entries {
@@ -509,12 +509,12 @@ impl Store {
     }
 
     pub fn ingest_hn_json_items(
-        &mut self,
+        &self,
         date_fallback: &str,
         items: &[HnContentItem],
         now_ts: i64,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         for (idx, item) in items.iter().enumerate() {
             let orig_url = item.url.as_deref().and_then(|u| {
                 if u.contains(&format!("news.ycombinator.com/item?id={}", item.id)) {
@@ -580,12 +580,12 @@ impl Store {
     }
 
     pub fn ingest_papers(
-        &mut self,
+        &self,
         fallback_date: &str,
         items: &[DailyPaperItem],
         now_ts: i64,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         for p in items {
             let pub_date = p
                 .published_at
@@ -818,10 +818,17 @@ impl Store {
         }
     }
 
+    /// Records the `today.md` expand checkbox. Only a genuine `user_checked` `0 -> 1` transition
+    /// auto-bookmarks the story, so un-bookmarking it in `saved.md` while `today.md` still shows `[x]`
+    /// never resurrects the bookmark on the next reconcile.
     pub fn set_user_checked(&self, id: i64, checked: bool) -> Result<()> {
         if checked {
+            // SQLite evaluates every SET expression against the pre-update row values.
             self.conn.execute(
-                "UPDATE stories SET user_checked = 1, bookmarked = 1 WHERE id = ?1",
+                "UPDATE stories SET
+                    bookmarked = CASE WHEN user_checked = 0 THEN 1 ELSE bookmarked END,
+                    user_checked = 1
+                 WHERE id = ?1",
                 params![id],
             )?;
         } else {
@@ -929,6 +936,14 @@ impl Store {
 
         let mut candidates: Vec<(StoryRecord, f64)> = Vec::new();
 
+        // Short (< 3 char) tokens cannot use the trigram index, so they are pushed down as
+        // `LIKE ... ESCAPE '\'` predicates BEFORE `LIMIT 120`; otherwise long multi-month windows
+        // could fill the candidate set with rows that the short tokens later reject.
+        let short_like_patterns: Vec<String> = short_tokens
+            .iter()
+            .map(|t| format!("%{}%", escape_sql_like(&t.to_lowercase())))
+            .collect();
+
         if !trigram_tokens.is_empty() {
             let fts_expr = trigram_tokens
                 .iter()
@@ -936,9 +951,12 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(" AND ");
 
+            let short_clause =
+                like_all_clause(&story_haystack_sql("s."), 3, short_like_patterns.len());
+
             // ORDER BY `s.first_seen_date DESC, raw_bm25 ASC, s.comments_count DESC` guarantees recent
             // high-signal matches are never starved out by 6-month-old low-rowid rows before `LIMIT 120`!
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT s.id, s.first_seen_date, s.edition_slot, s.edition_rank, s.pinned_bucket, s.author, s.story_type,
                         s.orig_url, s.orig_domain, s.score, s.comments_count, s.title_en, s.title_zh,
                         s.summary_en, s.summary_zh, s.key_quote, s.comments_md, s.etag,
@@ -947,12 +965,15 @@ impl Store {
                         bm25(stories_fts, 3.0, 3.0, 2.5, 1.2, 1.2, 1.5, 1.8) AS raw_bm25
                  FROM stories_fts
                  JOIN stories s ON s.id = stories_fts.rowid
-                 WHERE stories_fts MATCH ?1 AND s.first_seen_date >= ?2 AND s.edition_slot >= 0
+                 WHERE stories_fts MATCH ?1 AND s.first_seen_date >= ?2 AND s.edition_slot >= 0{short_clause}
                  ORDER BY s.first_seen_date DESC, raw_bm25 ASC, s.comments_count DESC
-                 LIMIT 120",
-            )?;
+                 LIMIT 120"
+            );
+            let mut bind: Vec<String> = vec![fts_expr, cutoff_date];
+            bind.extend(short_like_patterns);
 
-            let rows = stmt.query_map(params![fts_expr, cutoff_date], |r| {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind.iter()), |r| {
                 let story = row_to_story(r)?;
                 let bm25_val: f64 = r.get(26)?;
                 Ok((story, bm25_val.abs().max(0.1)))
@@ -965,24 +986,19 @@ impl Store {
                 }
             }
         } else {
-            let first = &short_tokens[0];
-            let escaped = escape_sql_like(&first.to_lowercase());
-            let like_pat = format!("%{escaped}%");
+            let short_clause =
+                like_all_clause(&story_haystack_sql(""), 2, short_like_patterns.len());
             let sql = format!(
                 "SELECT {STORY_SELECT_COLS}
                  FROM stories
-                 WHERE first_seen_date >= ?1 AND edition_slot >= 0
-                   AND LOWER(
-                       COALESCE(title_en,'') || ' ' || COALESCE(title_zh,'') || ' ' ||
-                       COALESCE(orig_domain,'') || ' ' || COALESCE(summary_en,'') || ' ' ||
-                       COALESCE(summary_zh,'') || ' ' || COALESCE(key_quote,'') || ' ' ||
-                       COALESCE(comments_md,'')
-                   ) LIKE ?2 ESCAPE '\\'
+                 WHERE first_seen_date >= ?1 AND edition_slot >= 0{short_clause}
                  ORDER BY first_seen_date DESC, comments_count DESC, score DESC
                  LIMIT 120"
             );
+            let mut bind: Vec<String> = vec![cutoff_date];
+            bind.extend(short_like_patterns);
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![cutoff_date, like_pat], row_to_story)?;
+            let rows = stmt.query_map(params_from_iter(bind.iter()), row_to_story)?;
             for item in rows {
                 let story = item?;
                 if matches_all_short_tokens(&story, &short_tokens) {
@@ -1033,6 +1049,8 @@ impl Store {
         Ok(hits)
     }
 
+    /// Lists recent radar stories with `only_show`, `only_ratioed` and `topic` filters pushed down into
+    /// SQL before `LIMIT`, so 14–365 day windows are never truncated by unrelated front-page rows.
     pub fn search_radar_stories(
         &self,
         topic: Option<&str>,
@@ -1045,47 +1063,49 @@ impl Store {
             - chrono::Duration::days(i64::from(lookback_days)))
         .format("%Y-%m-%d")
         .to_string();
+        let tokens = topic.map(split_search_tokens).unwrap_or_default();
+
+        let mut where_sql = String::from("first_seen_date >= ?1 AND edition_slot >= 0");
+        if only_show {
+            where_sql.push_str(
+                " AND (story_type = 'show'
+                       OR substr(COALESCE(title_en, ''), 1, 8) = 'Show HN:'
+                       OR substr(COALESCE(title_zh, ''), 1, 7) = 'Show HN'
+                       OR substr(COALESCE(orig_domain, ''), 1, 11) = 'github.com/')",
+            );
+        }
+        if only_ratioed {
+            where_sql.push_str(
+                " AND comments_count >= 20
+                  AND (CAST(comments_count AS REAL) / MAX(score, 15)) >= 0.60",
+            );
+        }
+        where_sql.push_str(&like_all_clause(&story_haystack_sql(""), 2, tokens.len()));
+
         let sql = format!(
             "SELECT {STORY_SELECT_COLS}
              FROM stories
-             WHERE first_seen_date >= ?1 AND edition_slot >= 0
+             WHERE {where_sql}
              ORDER BY first_seen_date DESC, score DESC
              LIMIT 300"
         );
+        let mut bind: Vec<String> = vec![cutoff_date];
+        bind.extend(
+            tokens
+                .iter()
+                .map(|t| format!("%{}%", escape_sql_like(&t.to_lowercase()))),
+        );
+
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![cutoff_date], row_to_story)?
+            .query_map(params_from_iter(bind.iter()), row_to_story)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let tokens = topic.map(split_search_tokens).unwrap_or_default();
+        // Unicode-aware re-check (SQLite `LOWER()` only folds ASCII).
         let mut filtered: Vec<StoryRecord> = rows
             .into_iter()
-            .filter(|s| {
-                if only_show {
-                    let is_show = s.story_type == "show"
-                        || s.title_en
-                            .as_deref()
-                            .map(|t| t.starts_with("Show HN:"))
-                            .unwrap_or(false)
-                        || s.title_zh
-                            .as_deref()
-                            .map(|t| t.starts_with("Show HN"))
-                            .unwrap_or(false)
-                        || s.orig_domain
-                            .as_deref()
-                            .map(|d| d.starts_with("github.com/"))
-                            .unwrap_or(false);
-                    if !is_show {
-                        return false;
-                    }
-                }
-                if only_ratioed && (s.comments_count < 20 || s.controversy_ratio() < 0.60) {
-                    return false;
-                }
-                matches_all_short_tokens(s, &tokens)
-            })
+            .filter(|s| matches_all_short_tokens(s, &tokens))
             .collect();
-
         filtered.truncate(limit);
         Ok(filtered)
     }
@@ -1100,19 +1120,30 @@ impl Store {
             - chrono::Duration::days(i64::from(lookback_days)))
         .format("%Y-%m-%d")
         .to_string();
-        let mut stmt = self.conn.prepare(
+        let tokens = topic.map(split_search_tokens).unwrap_or_default();
+        let haystack = "LOWER(COALESCE(title_en,'') || ' ' || COALESCE(title_zh,'') || ' ' || \
+                        COALESCE(summary_en,'') || ' ' || COALESCE(summary_zh,'') || ' ' || \
+                        COALESCE(github_repo,''))";
+        let topic_clause = like_all_clause(haystack, 2, tokens.len());
+        let sql = format!(
             "SELECT paper_id, published_date, title_en, title_zh, summary_en, summary_zh,
                     quote, github_repo, project_page, org_name, upvotes, num_comments, author_participating
              FROM papers
-             WHERE published_date >= ?1
+             WHERE published_date >= ?1{topic_clause}
              ORDER BY author_participating DESC, (github_repo IS NOT NULL) DESC, upvotes DESC
-             LIMIT 200",
-        )?;
+             LIMIT 200"
+        );
+        let mut bind: Vec<String> = vec![cutoff_date];
+        bind.extend(
+            tokens
+                .iter()
+                .map(|t| format!("%{}%", escape_sql_like(&t.to_lowercase()))),
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![cutoff_date], row_to_paper)?
+            .query_map(params_from_iter(bind.iter()), row_to_paper)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let tokens = topic.map(split_search_tokens).unwrap_or_default();
         let mut out: Vec<PaperRecord> = rows
             .into_iter()
             .filter(|p| {
@@ -1222,7 +1253,7 @@ impl Store {
 
         let tx = self.conn.transaction()?;
         let stories_deleted = tx.execute(
-            "DELETE FROM stories WHERE first_seen_date < ?1 AND bookmarked = 0 AND user_checked = 0",
+            "DELETE FROM stories WHERE first_seen_date < ?1 AND bookmarked = 0",
             params![cutoff_date],
         )?;
         let digests_deleted = tx.execute(
@@ -1342,6 +1373,30 @@ pub fn split_search_tokens(query: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+/// SQL expression lower-casing the searchable story columns (optionally `alias.`-prefixed).
+fn story_haystack_sql(alias: &str) -> String {
+    format!(
+        "LOWER(COALESCE({a}title_en,'') || ' ' || COALESCE({a}title_zh,'') || ' ' || \
+         COALESCE({a}orig_domain,'') || ' ' || COALESCE({a}summary_en,'') || ' ' || \
+         COALESCE({a}summary_zh,'') || ' ' || COALESCE({a}key_quote,'') || ' ' || \
+         COALESCE({a}comments_md,''))",
+        a = alias
+    )
+}
+
+/// Builds ` AND <haystack> LIKE ?N ESCAPE '\'` for `count` consecutive positional parameters
+/// starting at `first_param`.
+fn like_all_clause(haystack_sql: &str, first_param: usize, count: usize) -> String {
+    let mut out = String::new();
+    for i in 0..count {
+        out.push_str(&format!(
+            " AND {haystack_sql} LIKE ?{} ESCAPE '\\'",
+            first_param + i
+        ));
+    }
+    out
 }
 
 pub fn escape_sql_like(raw: &str) -> String {

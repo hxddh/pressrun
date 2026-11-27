@@ -8,7 +8,7 @@ use crate::error::{PressrunError, Result};
 pub const APP_NAME: &str = "pressrun";
 pub const DEFAULT_BASE_URL: &str = "https://zeli.app";
 pub const DEFAULT_ALGOLIA_URL: &str = "https://hn.algolia.com";
-pub const DEFAULT_USER_AGENT: &str = "pressrun/0.4.0 (+https://zeli.app/docs)";
+pub const DEFAULT_USER_AGENT: &str = "pressrun/0.4.1 (+https://zeli.app/docs)";
 pub const DEFAULT_LAUNCHD_LABEL: &str = "local.pressrun.daemon";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +112,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
         let mut cfg = if let Some(path) = config_path {
-            let raw = fs::read_to_string(path)?;
+            let raw = fs::read_to_string(expand_tilde(path))?;
             toml::from_str::<AppConfig>(&raw)?
         } else {
             let default_cfg = default_home_dir()
@@ -142,6 +142,8 @@ impl AppConfig {
                 cfg.algolia_base_url = env_alg.trim().trim_end_matches('/').to_string();
             }
         }
+        cfg.data_dir = expand_tilde(&cfg.data_dir);
+        cfg.briefings_dir = expand_tilde(&cfg.briefings_dir);
         cfg.validate_user_agent()?;
         Ok(cfg)
     }
@@ -191,7 +193,7 @@ impl AppConfig {
             && (ua.contains("Chrome/") || ua.contains("Firefox/") || ua.contains("Safari/"));
         if looks_like_spoofed_browser {
             return Err(PressrunError::Config(
-                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/0.4.0'".into(),
+                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/0.4.1'".into(),
             ));
         }
         Ok(())
@@ -202,4 +204,36 @@ pub fn default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Expands a leading `~` / `~/` to `$HOME` (TOML values and `--flag=~/...` arguments are never
+/// expanded by the shell). Any other path is returned unchanged.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw == "~" {
+        return default_home_dir();
+    }
+    match raw.strip_prefix("~/") {
+        Some(rest) => default_home_dir().join(rest),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Expands `~/` and resolves relative paths against the current working directory, so values written
+/// into a `launchd` plist stay valid regardless of the daemon's `WorkingDirectory`.
+pub fn absolutize_path(path: &Path) -> PathBuf {
+    let expanded = expand_tilde(path);
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd
+            .join(expanded)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect(),
+        Err(_) => expanded,
+    }
 }

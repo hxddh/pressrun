@@ -149,6 +149,19 @@ pub fn format_rebuttal_markdown_line(r: &RebuttalReply) -> String {
     )
 }
 
+/// Splices a cached 2nd-level rebuttal line directly beneath the first `**[author](url)**` comment block.
+pub fn splice_rebuttal_line_under_first_comment(c_md: &str, reb_md: Option<&str>) -> String {
+    let Some(r_line) = reb_md.filter(|s| !s.is_empty()) else {
+        return c_md.to_string();
+    };
+    if let Some(split_pos) = c_md.find("\n\n**[") {
+        let (first_block, rest) = c_md.split_at(split_pos);
+        format!("{first_block}\n{r_line}{rest}")
+    } else {
+        format!("{c_md}\n{r_line}")
+    }
+}
+
 pub fn fetch_top_comment_rebuttal(cfg: &AppConfig, comment_id: i64) -> Option<RebuttalReply> {
     fetch_top_comment_rebuttal_with_agent(cfg, None, comment_id)
 }
@@ -462,29 +475,34 @@ fn expand_anchor_hrefs(input: &str) -> String {
             continue;
         };
 
+        // Keep both the anchor text and the href entity-ENCODED here: decoding `&lt;` / `&gt;` now would
+        // re-introduce raw `<` / `>` that the later `strip_raw_tags` pass would treat as a tag opener and
+        // swallow the rest of the comment. `strip_hn_html` decodes entities exactly once at the very end.
         let inner_html = &after_open_tag[..close_idx];
-        let inner_text = decode_html_entities(&strip_raw_tags(inner_html));
-        let href_opt = extract_href_attr(attrs).map(|h| decode_html_entities(&h));
+        let inner_raw = strip_raw_tags(inner_html);
+        let href_opt = extract_href_attr(attrs);
 
         match href_opt {
-            Some(href) if !href.is_empty() => {
-                let inner_trimmed = inner_text.trim();
-                let looks_like_truncated_or_raw_url = inner_trimmed.is_empty()
-                    || inner_trimmed == href
-                    || inner_trimmed.contains("...")
-                    || inner_trimmed.contains('…')
-                    || inner_trimmed.starts_with("http://")
-                    || inner_trimmed.starts_with("https://");
+            Some(href_raw) if !href_raw.trim().is_empty() => {
+                let inner_trimmed = inner_raw.trim();
+                let inner_decoded = decode_html_entities(inner_trimmed);
+                let href_decoded = decode_html_entities(&href_raw);
+                let looks_like_truncated_or_raw_url = inner_decoded.is_empty()
+                    || inner_decoded == href_decoded
+                    || inner_decoded.contains("...")
+                    || inner_decoded.contains('…')
+                    || inner_decoded.starts_with("http://")
+                    || inner_decoded.starts_with("https://");
                 if looks_like_truncated_or_raw_url {
-                    out.push_str(&href);
+                    out.push_str(&href_raw);
                 } else {
                     out.push_str(inner_trimmed);
                     out.push_str(" (");
-                    out.push_str(&href);
+                    out.push_str(&href_raw);
                     out.push(')');
                 }
             }
-            _ => out.push_str(inner_text.trim()),
+            _ => out.push_str(inner_raw.trim()),
         }
 
         rest = &after_open_tag[close_idx + 4..];
@@ -579,6 +597,8 @@ pub fn decode_html_entities(input: &str) -> String {
     out
 }
 
+/// Converts HN comment HTML into plain text: paragraph/line breaks and code fences first, anchors
+/// expanded to `text (href)`, every remaining tag stripped, and HTML entities decoded exactly once last.
 pub fn strip_hn_html(raw: &str) -> String {
     let with_breaks = raw
         .replace("<p>", "\n\n")

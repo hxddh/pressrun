@@ -2,76 +2,124 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-Single-binary Hacker News **Movable-Type Markdown Digest Daemon** (`today.md` + `saved.md`) and **Skeptic & Radar MCP Server** (`stdio` JSON-RPC 2.0), powered by [Zeli](https://zeli.app/docs) (`https://zeli.app/skill.md` · `https://zeli.app/llms.txt`) with official [HN Algolia](https://hn.algolia.com/api) story & comment-level fallback.
+A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md`) and **Skeptic & Radar MCP server** (stdio JSON-RPC 2.0). Bilingual digests and comment translations come from [Zeli](https://zeli.app/docs), with long-tail story and comment fallback through the official [HN Algolia API](https://hn.algolia.com/api).
 
-## Why `pressrun`?
+## Why pressrun?
 
-1. **Calm, Slot-Pinned Morning Edition (`today.md`)**: Syncs English and Chinese Hacker News digests into one local SQLite WAL store, locking each story's section (`Focus`, `High Controversy`, `Front Page`, `Folded`) and `(edition_slot, edition_rank)` on first arrival so hourly score swings never scramble your reading scroll position.
-2. **Interactive `[x]` Comment Hydration & Sticky Bookmarks (`saved.md`)**: Check `- [x] 展开社区高赞长评 #hn-{id}` in any Markdown editor (Obsidian, Vim, VS Code, Zed) to lazily hydrate curated community comments inline and automatically save the item to `saved.md`. Unchecking `[ ]` in `today.md` folds comments back up without losing your bookmark.
-3. **Production Field-Report Guardrail for Coding Agents (`pressrun mcp`)**: Exposes two focused MCP tools (`hn_skeptic_audit` and `hn_recent_radar`) over `stdio` (`NDJSON` & `Content-Length` dual framing) so Claude Code, Cursor, or Codex can check real-world HN production postmortems, maintainer 2nd-level rebuttals, benchmark critiques, and `Ask HN` war stories before recommending a library or service.
-
-## Architecture Principles
-
-- **Zero Async Runtime / Zero SDK Bloat**: Pure synchronous Rust (`rusqlite` bundled SQLite + FTS5 `trigram`, pooled `ureq` Keep-Alive TLS, `notify`, `clap`), 11 direct crate dependencies, single self-contained binary.
-- **macOS `launchd` Native**: Built-in `flock` single-instance lock, `SIGTERM`/`SIGINT` WAL-checkpoint shutdown, `O_APPEND`-safe UTF-8 `copytruncate` log rotation, 24h morning carryover right after `00:00 UTC`, and exponential Wi-Fi wake backoff.
+1. **A calm, slot-pinned morning edition (`today.md`).** English and Chinese digests are merged into one local SQLite WAL store. Each story's section (Focus, High Controversy, Front Page, Folded) and position are fixed when it first arrives, so hourly score changes never move what you are reading.
+2. **Expand comments with `[x]`; bookmarks persist (`saved.md`).** In any editor (Obsidian, Vim, VS Code, Zed), change `- [ ] 展开社区高赞长评 #hn-{id}` to `[x]`. pressrun fetches curated community comments inline and saves the story to `saved.md`. Unchecking in `today.md` only folds the comments; unchecking in `saved.md` removes the bookmark.
+3. **A field-report check for coding agents (`pressrun mcp`).** Two focused MCP tools let Claude Code, Cursor or Codex look up real HN production postmortems, maintainer replies, benchmark critiques and Ask HN war stories before recommending a library or service.
 
 ## Installation
 
-### From Source
+### Prebuilt binaries (recommended)
+
+Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-git clone https://github.com/hxddh/pressrun.git
-cd pressrun
-cargo install --path .
+VERSION=v0.4.1
+TARGET=aarch64-apple-darwin   # pick your platform
+curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
+curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf "pressrun-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   # or /usr/local/bin
 ```
 
-### Prebuilt Binaries
-
-Download the latest archive for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) or Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) from [GitHub Releases](https://github.com/hxddh/pressrun/releases).
-
-## Quick Start
+### With Cargo
 
 ```bash
-# 1. Seed the last 30 days of bilingual archives + Show HN / Daily Papers radar
-pressrun sync --backfill-days 30 --with-radar
-
-# 2. Check daemon, SQLite WAL coverage & upstream poll diagnostics
-pressrun status
-
-# 3. Audit a library/runtime/service from CLI (supports slash slugs & CJK)
-pressrun audit "rust/tokio" --days 90
-pressrun radar --kind all --days 14
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.1
 ```
 
-## macOS `launchd` Background Daemon
+## Quick start
 
 ```bash
-pressrun service install-launchd
+pressrun sync --backfill-days 30 --with-radar   # seed 30 days of archives + Show HN / Daily Papers radar
+pressrun status                                 # daemon, archive coverage and upstream poll state
+pressrun audit "rust/tokio" --days 90           # field reports for a library (slugs, URLs, CJK)
+pressrun radar --kind show --days 14            # recent Show HN launches
+```
+
+## Where files live
+
+| What | Default path | Override |
+|---|---|---|
+| Morning briefing | `~/Briefings/today.md` | `briefings_dir` / `--briefings-dir` |
+| Bookmark ledger | `~/Briefings/saved.md` | same |
+| Daily archives | `~/Briefings/archive/YYYY-MM-DD.md` | same |
+| SQLite store | `~/.local/share/pressrun/pressrun.sqlite3` | `data_dir` / `--data-dir` |
+| Config file (optional) | `~/.config/pressrun/config.toml` | `--config` |
+| Daemon logs | `~/Library/Logs/pressrun/` (macOS) · `<data_dir>/logs/` (Linux) | |
+
+Start from [`config.example.toml`](config.example.toml). A leading `~/` is expanded in config values and CLI paths. `PRESSRUN_BASE_URL`, `PRESSRUN_ALGOLIA_URL` and `PRESSRUN_USER_AGENT` override the matching config keys.
+
+**Reading in Obsidian:** point `briefings_dir` at a folder inside your vault:
+
+```toml
+# ~/.config/pressrun/config.toml
+briefings_dir = "~/Obsidian/MyVault/Briefings"
+```
+
+Check boxes in Obsidian as usual. The `--watch` daemon picks up each save within a second.
+
+## macOS launchd daemon
+
+```bash
+pressrun service install-launchd   # writes ~/Library/LaunchAgents/local.pressrun.daemon.plist (absolute paths)
 launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"
 launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
 ```
 
-## MCP Server Configuration (Claude Code / Cursor / Codex)
+To remove it: `launchctl bootout gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"`. [`contrib/launchd/`](contrib/launchd/local.pressrun.daemon.plist) has a hand-editable template.
+
+## CLI reference
+
+Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefings-dir`, `--base-url`, `--user-agent`.
+
+| Command | Purpose | Key flags |
+|---|---|---|
+| `sync` | Sync bilingual digests and write `today.md` + `archive/` | `--date`, `--backfill-days N`, `--with-radar`, `--force`, `--watch`, `--interval-secs` (≥ 900) |
+| `reconcile` | Apply checkbox edits once (`today.md` by default; `saved.md` syncs bookmarks only) | `--file`, `--date` |
+| `audit <subject>` | Skeptic report for a library, service, domain, repo slug, URL or CVE | `--days` (180), `--offline` |
+| `radar` | Recent Show HN, ratioed threads and Daily Papers | `--topic`, `--kind all\|show\|papers\|ratioed`, `--days` (14), `--offline` |
+| `status` (`doctor`) | Daemon, store, workspace and log diagnostics | `--json` |
+| `prune` | Delete unbookmarked stories, papers and Algolia cache older than N days | `--keep-days` (90, minimum 7) |
+| `mcp` | Run the MCP server over stdio | `--offline` |
+| `service print-plist` / `install-launchd` | Print or install the macOS LaunchAgent | `--label`, `--bin-path`, `--output`, `--interval-secs` |
+
+## MCP server
 
 ```json
 {
   "mcpServers": {
-    "pressrun": {
-      "command": "pressrun",
-      "args": ["mcp"]
-    }
+    "pressrun": { "command": "pressrun", "args": ["mcp"] }
   }
 }
 ```
 
-## Development & Verification
+| Tool | Arguments | Returns |
+|---|---|---|
+| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE), `days` (integer, default 180, 1–3650) | Top HN threads with summaries, curated comments, 2nd-level rebuttals and related papers; falls back to HN Algolia when the local archive has no match |
+| `hn_recent_radar` | `topic` (string, optional), `kind` (`all` · `show` · `papers` · `ratioed`, default `all`), `days` (integer, default 14, 1–365) | Recent Show HN launches, ratioed threads and Daily Papers (open-source repos first) |
+
+Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand.
+
+## Design
+
+- **Synchronous and small.** No async runtime and no SDKs: `rusqlite` (bundled SQLite with an FTS5 trigram index), pooled `ureq`, `notify` and `clap`. 11 direct dependencies, one self-contained binary.
+- **Built for `launchd`.** A `flock` single-instance lock, a WAL checkpoint on `SIGTERM` / `SIGINT`, `O_APPEND`-safe log rotation, a 24-hour carryover after `00:00 UTC`, and exponential backoff after Wi-Fi wake.
+
+## Development
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 ```
 
-## Attribution & License
+See [`AGENTS.md`](AGENTS.md) for architecture rules and contribution conventions.
 
-Digest summaries and comment translations are fetched from [Zeli](https://zeli.app/docs) with long-tail & 2nd-level reply fallback via the [Hacker News Algolia API](https://hn.algolia.com/api). Released under the [MIT License](LICENSE).
+## Attribution and license
+
+Digest summaries and comment translations come from [Zeli](https://zeli.app/docs); long-tail stories and 2nd-level replies come from the [Hacker News Algolia API](https://hn.algolia.com/api). Released under the [MIT License](LICENSE).

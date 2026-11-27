@@ -1,30 +1,82 @@
 # Changelog
 
 All notable changes to `pressrun` are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [0.4.1] - 2026-11-27
+
+A convergence release: bug fixes and docs only. No new dependencies, subcommands or MCP tools.
+
+### Fixed
+
+- **Bookmarks and checkboxes**
+  - `pressrun reconcile --file saved.md` now only syncs bookmarks. It no longer writes a morning
+    briefing into `saved.md`.
+  - Checking `[x]` in `today.md` bookmarks a story only on the first check (unchecked → checked). A
+    bookmark you remove in `saved.md` no longer comes back while `today.md` still shows `[x]`.
+  - `pressrun prune` now deletes expired stories that are not bookmarked, even if they were once
+    expanded (`user_checked`).
+  - In `--watch` mode, editing `saved.md` redraws `today.md` straight away, so stale
+    `★ 已入收藏夹` badges disappear.
+  - Each `saved.md` entry now includes the story's community comments (and any cached 2nd-level
+    rebuttal) in a collapsed `<details>` block, so the ledger reads fully offline.
+- **HTML cleanup and truncation**
+  - HN comment HTML is now entity-decoded once, after tags are stripped. Text such as `x &lt; 0` or
+    `Vec&lt;T&gt;` inside a link no longer swallows the rest of the comment.
+  - Markdown truncation backs off only for a genuinely unclosed `[label](url` link (URLs with
+    balanced parentheses are supported). It no longer cuts at ordinary brackets like `arr[0]`, and
+    it closes a dangling ```` ``` ```` code fence.
+- **Search**
+  - Skeptic search now applies short tokens (1–2 characters, e.g. two-character Chinese words) in
+    SQL before the 120-row candidate limit. Radar applies `show` / `ratioed` / `topic` filters
+    before its limit too, so 14–365 day windows are no longer cut short by unrelated recent rows.
+  - `audit` / `hn_skeptic_audit` accept `http(s)://` URLs as the subject. A URL is reduced to
+    `github.com/owner/repo` (with any trailing `.git` removed) or to its bare host before searching.
+- **Sync and daemon**
+  - Bilingual `latest.md` sync keeps the newest edition date. A Chinese feed that lags behind after
+    `00:00 UTC` no longer rolls `today.md` back to yesterday.
+  - `pressrun radar` and `hn_recent_radar` now fetch radar data on demand when it has never been
+    synced or has expired, and seed one `latest.md` edition when the archive is empty. This fixes
+    empty results on first run. `pressrun radar --offline` keeps the old local-only behaviour.
+  - Signal handlers no longer set `SA_RESTART`, so `SIGTERM` / `SIGINT` interrupts slow requests.
+    `--backfill-days` and `--watch` now exit cleanly with a WAL checkpoint and do not log the
+    interruption as an error.
+  - `--backfill-days` skips `backfill_delay_ms` for dates already stored locally, and keeps any
+    checkbox edits in `archive/*.md` when it rewrites them.
+- **Paths and rendering**
+  - A leading `~/` is expanded in config-file paths and CLI path arguments.
+  - `service print-plist` / `install-launchd` write absolute paths to the plist.
+  - A `*` or `_` in an English title no longer breaks the italic `Original:` line.
+  - URLs that contain parentheses or spaces are wrapped in `<...>`.
+
+### Docs
+
+- Updated both READMEs: prebuilt-binary install, default paths, an Obsidian example, and a
+  CLI/MCP quick reference.
+- Added `AGENTS.md`. Documented `data_dir`, `briefings_dir` and the `PRESSRUN_*` environment
+  variables in `config.example.toml`. Replaced the sandbox paths in the launchd template with
+  `/Users/<you>/...` examples.
 
 ## [0.4.0] - 2026-11-27
 
-### Fixed & Hardened
-- **Recency-Ordered FTS5 Candidate Selection**: Added `ORDER BY s.first_seen_date DESC, raw_bm25 ASC, s.comments_count DESC LIMIT 120` on `stories_fts` queries so recent production postmortems are never truncated behind older low-rowid matches over multi-month windows.
-- **Strict Zeli / Algolia Cache Isolation**: Isolated `algolia_cache` from `stories` so repeated and `--offline` long-tail queries preserve all multi-comment 2nd-level rebuttals and `Ask HN` comment hits without fabricating non-existent Zeli story URLs.
-- **Automatic Deferred Comment Backfill**: Added `hydrate_pending_checked_stories` during scheduled syncs so checked (`[x]`) young posts whose comments were still generating automatically populate on subsequent refreshes without requiring a second manual file edit.
-- **Connection-Pooled HTTP & TLS Reuse**: Reused pre-built `ureq::Agent` pools across Zeli and Algolia requests, loading OS root certificates once at startup and keeping HTTP/1.1 TLS 1.3 sessions warm.
-- **Graceful Signal Shutdown & Self-Describing Reconcile**: Added `SIGTERM`/`SIGINT` handlers with SQLite WAL checkpoint on exit, `EnvironmentVariables.HOME` in `launchd` plist output, `(YYYY-MM-DD)` header auto-detection in `pressrun reconcile`, `synced_digests` cleanup during `prune`, byte-first HTTP cap checks, nested bracket link parsing, and link-safe Markdown truncation.
-- **Pure-HN Default Briefing**: Set `include_papers_in_briefing = false` by default so `today.md` stays a focused Hacker News edition unless Daily Papers rendering is opted in.
-
-## [0.3.0] - 2026-11-27
-
-### Added & Fixed
-- Added `pressrun status` (`doctor` alias, `--json`), `pressrun prune --keep-days`, and sticky `saved.md` bookmarks decoupled from `<details>` collapse/expand in `today.md`.
-- Added `O_APPEND` descriptor enforcement and UTF-8 newline alignment for `copytruncate` daemon log rotation under macOS `launchd`.
-- Added 300s midnight UTC rollover probe throttling, exact `item.time` UTC date assignment and `edition_slot = 0` isolation for `Show HN` radar items, balanced-parenthesis URL parsing, conservative end-of-day `Sealed` maturity checks, 8 MiB MCP/HTTP frame caps, and `tags=comment` `Ask HN` fallback.
-
-## [0.2.0] - 2026-11-27
+First public release.
 
 ### Added
-- 24h East-Asia morning carryover window, single-instance `flock` daemon lock, wall-clock sleep-aware exponential backoff scheduler, `FSEvents`/Vim rename coalescing, parallel `std::thread::scope` MCP hydration, `Content-Length` + `NDJSON` dual stdio framing, and HN Algolia long-tail + 2nd-level rebuttal fallback.
 
-## [0.1.0] - 2026-11-27
-
-### Added
-- Initial single-binary Rust implementation of bilingual Zeli digest ingestion, SQLite WAL + FTS5 `trigram` store, slot-pinned `today.md` movable-type renderer, checkbox lazy hydration, and `stdio` MCP server (`hn_skeptic_audit`, `hn_recent_radar`).
+- **Morning briefing (`today.md`)**: merges the English and Chinese Zeli digests into one local
+  SQLite (WAL + FTS5 trigram) store. Each story's section (Focus / High Controversy / Front Page /
+  Folded) and position are fixed when it first arrives, so hourly refreshes never reshuffle your
+  reading position. Sparse early-UTC editions carry over yesterday's highlights.
+- **Interactive comments and bookmarks**: check `[x]` in any editor to fetch curated community
+  comments inline; checked stories are saved to `saved.md`. Unchecking in `today.md` only folds the
+  comments; unchecking in `saved.md` removes the bookmark. Comments that are still being generated
+  are filled in on a later refresh.
+- **MCP server (`pressrun mcp`)**: two stdio tools, `hn_skeptic_audit` and `hn_recent_radar`
+  (NDJSON and `Content-Length` framing). When the local archive has nothing, the audit falls back
+  to HN Algolia stories, Ask HN comments and 2nd-level replies, and caches the results.
+- **Daemon and operations**: `sync --watch` with a single-instance `flock` lock, sleep-aware
+  exponential backoff, a WAL checkpoint on `SIGTERM` / `SIGINT`, and `O_APPEND`-safe log rotation.
+  Also adds `pressrun status` (`doctor`, `--json`), `pressrun prune`, and macOS `launchd` plist
+  generation (`pressrun service`).
+- Prebuilt archives for macOS (arm64, x86_64) and Linux (x86_64, arm64), with `SHA256SUMS.txt`.

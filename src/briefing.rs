@@ -6,6 +6,7 @@ use std::path::Path;
 use chrono::{NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 
+use crate::algolia::splice_rebuttal_line_under_first_comment;
 use crate::client::ZeliClient;
 use crate::config::{AppConfig, TriageRules};
 use crate::db::{HydrationState, PaperRecord, Store, StoryRecord};
@@ -62,6 +63,31 @@ impl SelfWriteGuard {
         let key = path.to_string_lossy().to_string();
         self.last_hashes.insert(key, sha256_hex(content.as_bytes()));
     }
+
+    /// Drops the remembered hash for `path` so the next reconcile re-renders it even though the file
+    /// on disk is still exactly what `pressrun` last wrote (e.g. after `saved.md` bookmark edits).
+    pub fn forget(&mut self, path: &Path) {
+        self.last_hashes.remove(path.to_string_lossy().as_ref());
+    }
+}
+
+const SAVED_LEDGER_FILE_NAME: &str = "saved.md";
+const SAVED_LEDGER_H1: &str = "# Pressrun 永久收藏夹";
+
+/// True when `path` is the bookmark ledger (`saved.md`) rather than a dated briefing, judged by file
+/// name or by the ledger's own H1 header.
+pub fn is_saved_ledger_path(path: &Path) -> bool {
+    if path.file_name().and_then(|n| n.to_str()) == Some(SAVED_LEDGER_FILE_NAME) {
+        return true;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim_start().starts_with(SAVED_LEDGER_H1))
+        })
+        .unwrap_or(false)
 }
 
 /// Extracts `(YYYY-MM-DD)` from the H1 header `# Pressrun 活字晨报 · Hacker News (YYYY-MM-DD)` of an existing
@@ -259,15 +285,27 @@ pub fn hydrate_pending_checked_stories(
     Ok(newly_ready)
 }
 
+/// Syncs `[x]` / `[ ]` edits from the configured `saved.md` into `bookmarked` and re-renders the ledger.
+/// Returns `true` when an external (non-self) edit was ingested, i.e. bookmark state may have changed.
 pub fn reconcile_saved_bookmarks_file(
     store: &Store,
     cfg: &AppConfig,
     guard: &mut SelfWriteGuard,
-) -> Result<()> {
-    let saved_path = cfg.saved_md_path();
-    let file_existed = match fs::read_to_string(&saved_path) {
+) -> Result<bool> {
+    reconcile_saved_bookmarks_at(store, &cfg.saved_md_path(), &cfg.base_url, guard)
+}
+
+/// Same as [`reconcile_saved_bookmarks_file`] for an explicit ledger path (`pressrun reconcile --file`).
+pub fn reconcile_saved_bookmarks_at(
+    store: &Store,
+    saved_path: &Path,
+    base_url: &str,
+    guard: &mut SelfWriteGuard,
+) -> Result<bool> {
+    let mut ingested = false;
+    let file_existed = match fs::read_to_string(saved_path) {
         Ok(existing) => {
-            if !guard.is_self_write(&saved_path, &existing) {
+            if !guard.is_self_write(saved_path, &existing) {
                 let (checked, unchecked) = parse_checkbox_states(&existing);
                 for id in unchecked {
                     store.set_bookmarked(id, false)?;
@@ -275,6 +313,7 @@ pub fn reconcile_saved_bookmarks_file(
                 for id in checked {
                     store.set_bookmarked(id, true)?;
                 }
+                ingested = true;
             }
             true
         }
@@ -284,10 +323,24 @@ pub fn reconcile_saved_bookmarks_file(
 
     let bookmarked = store.list_bookmarked_stories()?;
     if !bookmarked.is_empty() || file_existed {
-        let md = render_saved_bookmarks_markdown(&bookmarked, &cfg.base_url);
-        atomic_write_if_changed(&saved_path, &md, guard)?;
+        let md = render_saved_bookmarks_markdown(&bookmarked, base_url);
+        atomic_write_if_changed(saved_path, &md, guard)?;
     }
-    Ok(())
+    Ok(ingested)
+}
+
+/// Re-renders a briefing file even when it is byte-identical to `pressrun`'s own last write, bypassing
+/// the [`SelfWriteGuard`] short-circuit (used after `saved.md` edits to clear stale `★ 已入收藏夹` badges).
+pub fn force_redraw_briefing_file(
+    store: &Store,
+    client: Option<&ZeliClient>,
+    cfg: &AppConfig,
+    fallback_date: &str,
+    md_path: &Path,
+    guard: &mut SelfWriteGuard,
+) -> Result<usize> {
+    guard.forget(md_path);
+    reconcile_briefing_file(store, client, cfg, fallback_date, md_path, guard)
 }
 
 pub fn reconcile_briefing_file(
@@ -298,6 +351,13 @@ pub fn reconcile_briefing_file(
     md_path: &Path,
     guard: &mut SelfWriteGuard,
 ) -> Result<usize> {
+    // `saved.md` is a bookmark ledger, never a briefing: only sync bookmarks and never overwrite it
+    // with a rendered morning edition.
+    if is_saved_ledger_path(md_path) {
+        reconcile_saved_bookmarks_at(store, md_path, &cfg.base_url, guard)?;
+        return Ok(0);
+    }
+
     let existing = match fs::read_to_string(md_path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
@@ -546,7 +606,7 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
         ));
         if let Some(ref u) = s.orig_url {
             let dom = s.orig_domain.as_deref().unwrap_or("link");
-            out.push_str(&format!(" · [原文 ({dom})]({u})"));
+            out.push_str(&format!(" · [原文 ({dom})]({})", markdown_link_target(u)));
         }
         out.push_str(&format!(
             " · [HN 讨论]({hn_url}) · [Zeli 摘要]({zeli_url})\n\n"
@@ -558,6 +618,17 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
         }
         if let Some(ref q) = s.key_quote {
             out.push_str(&format!("> **Key quote:** {q}\n\n"));
+        }
+        // Keep hydrated community comments (plus any cached 2nd-level rebuttal) with the bookmark so the
+        // ledger stays fully readable offline; collapsed by default to keep the ledger scannable.
+        if let Some(ref c_md) = s.comments_md {
+            let enriched =
+                splice_rebuttal_line_under_first_comment(c_md, s.top_rebuttal_md.as_deref());
+            out.push_str(
+                "<details>\n<summary>精选社区高赞长评（离线存档 · via Zeli）</summary>\n\n",
+            );
+            out.push_str(enriched.trim_end());
+            out.push_str("\n\n</details>\n\n");
         }
     }
     out
@@ -588,7 +659,7 @@ fn render_story_block(
 
     if let (Some(en), Some(zh)) = (&s.title_en, &s.title_zh) {
         if en != zh {
-            out.push_str(&format!("*Original: {en}*\n\n"));
+            out.push_str(&format!("*Original: {}*\n\n", escape_markdown_emphasis(en)));
         }
     }
 
@@ -610,7 +681,7 @@ fn render_story_block(
     ));
     if let Some(ref u) = s.orig_url {
         let dom = s.orig_domain.as_deref().unwrap_or("link");
-        out.push_str(&format!(" · [原文 ({dom})]({u})"));
+        out.push_str(&format!(" · [原文 ({dom})]({})", markdown_link_target(u)));
     }
     out.push_str(&format!(
         " · [HN 讨论]({hn_url}) · [Zeli 摘要]({zeli_url})\n\n"
@@ -640,6 +711,34 @@ fn render_story_block(
             out.push_str("*（该帖社区长评译文尚在异步生成中，后续刷新将自动补齐；可先点击上方 HN 讨论查看实时原帖。）*\n");
         }
         out.push_str("\n</details>\n\n");
+    }
+}
+
+/// Escapes Markdown emphasis / escape characters so an English title containing `*` or `_`
+/// cannot terminate the surrounding `*Original: ...*` italics early.
+pub fn escape_markdown_emphasis(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Renders a Markdown link destination, wrapping URLs that contain parentheses or whitespace in
+/// `<...>` (with literal `<` / `>` percent-encoded) so every editor parses the link identically.
+pub fn markdown_link_target(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed
+        .chars()
+        .any(|c| c == '(' || c == ')' || c.is_whitespace() || c == '<' || c == '>')
+    {
+        let safe = trimmed.replace('<', "%3C").replace('>', "%3E");
+        format!("<{safe}>")
+    } else {
+        trimmed.to_string()
     }
 }
 

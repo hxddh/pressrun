@@ -1,6 +1,6 @@
 [package]
 name = "pressrun"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Movable-type Hacker News Markdown digest daemon and Skeptic MCP server"
 license = "MIT"

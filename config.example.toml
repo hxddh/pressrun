@@ -1,17 +1,32 @@
-# Optional configuration for `pressrun` (v0.4.0)
-# Default location: ~/.config/pressrun/config.toml
+# Optional configuration for `pressrun` (v0.4.1).
+# Default location: ~/.config/pressrun/config.toml (or pass `--config <path>`).
+# Every key is optional; omitted keys keep the defaults shown here. A leading `~/` is expanded.
+#
+# Environment overrides (applied after this file, before CLI flags):
+#   PRESSRUN_BASE_URL     upstream Zeli base URL         (default: https://zeli.app)
+#   PRESSRUN_ALGOLIA_URL  HN Algolia API base URL        (default: https://hn.algolia.com)
+#   PRESSRUN_USER_AGENT   honest tool User-Agent string  (browser-spoofing UAs are rejected)
+# CLI flags (`--data-dir`, `--briefings-dir`, `--base-url`, `--user-agent`) override everything.
+
+# SQLite WAL store (pressrun.sqlite3) and daemon lock. Linux daemon logs go to <data_dir>/logs;
+# macOS logs go to ~/Library/Logs/pressrun/.
+data_dir = "~/.local/share/pressrun"
+
+# Markdown output: today.md, saved.md and archive/YYYY-MM-DD.md.
+# Point it inside an Obsidian vault to read briefings there, e.g. "~/Obsidian/Vault/Briefings".
+briefings_dir = "~/Briefings"
 
 base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/0.4.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/0.4.1 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36
-backfill_delay_ms = 650
+backfill_delay_ms = 650            # Polite pause between backfilled dates (skipped for locally sealed dates)
 morning_min_stories = 15
-max_log_bytes = 5242880 # 5 MiB O_APPEND-safe copytruncate cap
+max_log_bytes = 5242880            # 5 MiB O_APPEND-safe copytruncate cap
 
 [triage]
 focus_keywords = [

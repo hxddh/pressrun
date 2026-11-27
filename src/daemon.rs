@@ -16,6 +16,9 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 
 /// Installs async-signal-safe `SIGTERM` and `SIGINT` handlers so `launchctl bootout` or `Ctrl-C`
 /// wakes `--watch` within `<= 1s`, checkpoints SQLite WAL, and exits with status `0`.
+///
+/// `SA_RESTART` is deliberately NOT set: a slow blocking socket read returns `EINTR` immediately
+/// instead of being transparently restarted, so long upstream requests abort promptly on shutdown.
 pub fn install_shutdown_signal_handlers() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     #[cfg(unix)]
@@ -23,7 +26,7 @@ pub fn install_shutdown_signal_handlers() {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = libc::SA_RESTART;
+        sa.sa_flags = 0;
         let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }

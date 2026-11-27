@@ -48,7 +48,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/0.4.0 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/0.4.1 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -123,7 +123,7 @@ fn parses_all_four_real_wire_edge_cases() {
 fn bilingual_merge_trigram_search_and_short_cjk_fallback() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let now_ts = Utc::now().timestamp();
 
@@ -155,7 +155,7 @@ fn bilingual_merge_trigram_search_and_short_cjk_fallback() {
 fn controversy_weighted_ranking_prioritizes_field_reports() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let now_ts = Utc::now().timestamp();
 
@@ -215,7 +215,7 @@ fn slot_pinning_checkbox_hydration_and_self_write_loop_guard() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = test_config(&tmp, &addr);
     cfg.morning_min_stories = 1;
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let mut guard = SelfWriteGuard::new();
     let date = "2026-11-26";
@@ -368,7 +368,7 @@ fn handles_404_backoff_etag_304_and_spoofed_ua_rejection() {
 
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, &addr);
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let now_ts = Utc::now().timestamp();
 
@@ -431,7 +431,7 @@ fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
 
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, &addr);
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let now_ts = Utc::now().timestamp();
@@ -491,7 +491,10 @@ fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
 
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "pressrun");
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "0.4.0");
+    assert_eq!(
+        lines[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert!(lines[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
@@ -548,7 +551,7 @@ fn morning_carryover_window_populates_sparse_utc_mornings_and_hydrates_carryover
 
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, &addr);
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let mut guard = SelfWriteGuard::new();
     let now_ts = Utc::now().timestamp();
@@ -707,7 +710,7 @@ fn fsevents_vim_atomic_rename_events_and_short_token_recency_ordering() {
     assert!(!is_relevant_briefing_event(&access_ev, &today_path));
 
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let old_date = (Utc::now().date_naive() - chrono::Duration::days(40))
         .format("%Y-%m-%d")
         .to_string();
@@ -780,7 +783,7 @@ fn mcp_content_length_header_framing_and_parallel_hydration_latency() {
 
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, &addr);
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let now_ts = Utc::now().timestamp();
@@ -904,7 +907,7 @@ fn algolia_long_tail_fallback_and_second_level_rebuttal_enrichment() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = test_config(&tmp, &addr);
     cfg.algolia_fallback = true;
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let now_ts = Utc::now().timestamp();
@@ -975,7 +978,7 @@ fn b1_b5_midnight_rollover_throttle_non_clobbering_pre_sync_and_toctou_safety() 
     // 2. Non-clobbering pre-sync checkbox ingest + TOCTOU `NotFound` resilience
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let mut guard = SelfWriteGuard::new();
     let now_ts = Utc::now().timestamp();
 
@@ -1070,7 +1073,7 @@ fn b2_o_append_log_rotation_eliminates_sparse_nul_holes_and_preserves_utf8() {
 fn b3_show_hn_radar_uses_item_time_utc_date_and_never_inflates_digest_edition_slots() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let now_ts = Utc::now().timestamp();
     let future_today = "2026-12-15";
 
@@ -1471,7 +1474,7 @@ fn c1_c3_c4_compound_slash_tokens_like_escape_sticky_bookmarks_papers_and_prune(
 fn r1_fts5_trigram_search_retains_newest_matches_beyond_120_older_rows() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let old_date = (Utc::now().date_naive() - chrono::Duration::days(60))
         .format("%Y-%m-%d")
         .to_string();
@@ -1630,7 +1633,7 @@ fn r3_pending_checked_young_story_auto_hydrates_on_subsequent_refresh_despite_se
     let tmp = TempDir::new().unwrap();
     let mut cfg = test_config(&tmp, &addr);
     cfg.morning_min_stories = 1;
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let mut guard = SelfWriteGuard::new();
     let date = "2026-11-27";
@@ -1797,9 +1800,9 @@ fn r5_r6_prune_clears_synced_digests_partial_bilingual_retry_keeps_slot_and_cros
     let client = ZeliClient::new(&cfg_live).unwrap();
 
     // Attempt 1: EN succeeds (`slot = 1`), ZH fails with 502
-    assert!(client.sync_day(&mut store, &cfg_live, None, false).is_err());
+    assert!(client.sync_day(&store, &cfg_live, None, false).is_err());
     // Attempt 2 (retry): EN skips (already polled), ZH succeeds -> MUST join `slot = 1`!
-    let resolved = client.sync_day(&mut store, &cfg_live, None, false).unwrap();
+    let resolved = client.sync_day(&store, &cfg_live, None, false).unwrap();
     assert_eq!(resolved, today_utc);
 
     let zh_only = store.get_story(710_002).unwrap().unwrap();
@@ -1816,7 +1819,7 @@ fn r7_r8_r9_r10_header_date_plist_home_utf8_cap_nested_brackets_case_anchors_and
     // R7a: `parse_briefing_header_date` + `reconcile_briefing_file` preserves displayed historical date
     let tmp = TempDir::new().unwrap();
     let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
     let mut guard = SelfWriteGuard::new();
     let now_ts = Utc::now().timestamp();
 
@@ -1901,6 +1904,47 @@ fn r7_r8_r9_r10_header_date_plist_home_utf8_cap_nested_brackets_case_anchors_and
     pressrun::daemon::request_shutdown_for_test();
     assert!(pressrun::daemon::is_shutdown_requested());
 
+    // v0.4.1: handlers are installed WITHOUT `SA_RESTART` so slow blocking reads return `EINTR`...
+    #[cfg(unix)]
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        assert_eq!(
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut current),
+            0
+        );
+        assert_eq!(
+            current.sa_flags & libc::SA_RESTART,
+            0,
+            "SIGTERM handler must not auto-restart interrupted syscalls"
+        );
+    }
+    // ...and an `EINTR` surfacing mid-body while shutdown is pending aborts the read instead of retrying.
+    struct InterruptedOnce(bool);
+    impl std::io::Read for InterruptedOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let payload = b"late body";
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok(n)
+        }
+    }
+    let interrupted = pressrun::client::read_bounded_utf8_body(
+        InterruptedOnce(false),
+        1024,
+        "https://example.test/slow",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        interrupted.contains("shutdown requested"),
+        "got: {interrupted}"
+    );
+    pressrun::daemon::install_shutdown_signal_handlers();
+
     // R8: Multi-byte UTF-8 body exceeding cap mid-codepoint reports byte cap, NOT invalid UTF-8!
     let cjk_payload = "活字晨报守护进程"; // 8 × 3 = 24 bytes; cap = 10 cuts right inside 4th CJK char!
     let err = pressrun::client::read_bounded_utf8_body(
@@ -1945,5 +1989,739 @@ fn r7_r8_r9_r10_header_date_plist_home_utf8_cap_nested_brackets_case_anchors_and
     assert!(
         !safe_cut.contains("https://news.yco"),
         "Safe truncation must strip unclosed link construct: {safe_cut}"
+    );
+}
+
+// ============================================================================
+// v0.4.1 Convergence Suite (bookmarks, HTML/truncation, SQL push-down, cross-day, paths)
+// ============================================================================
+
+fn days_ago(n: i64) -> String {
+    (Utc::now().date_naive() - chrono::Duration::days(n))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn entry(id: i64, rank: u32, title: &str, summary: &str) -> DigestEntry {
+    DigestEntry {
+        id,
+        rank,
+        title: title.into(),
+        score: 120,
+        comments_count: 40,
+        orig_url: None,
+        orig_domain: None,
+        summary: summary.into(),
+    }
+}
+
+/// Serves a fixed route table until idle for 3 seconds; unknown routes answer `404`.
+fn spawn_route_server(routes: Vec<(String, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let handle = thread::spawn(move || {
+        let mut seen = Vec::new();
+        while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(3)) {
+            let url = req.url().to_string();
+            seen.push(url.clone());
+            match routes.iter().find(|(path, _)| *path == url) {
+                Some((_, body)) => {
+                    let _ = req.respond(Response::from_string(body.clone()));
+                }
+                None => {
+                    let _ = req.respond(Response::from_string("not found").with_status_code(404));
+                }
+            }
+        }
+        seen
+    });
+    (addr, handle)
+}
+
+fn write_cli_config(tmp: &TempDir, base_url: &str, backfill_delay_ms: u64) -> PathBuf {
+    let path = tmp.path().join("config.toml");
+    let toml = format!(
+        "base_url = \"{base_url}\"\nalgolia_base_url = \"{base_url}\"\nalgolia_fallback = false\n\
+         user_agent = \"pressrun-test/0.4.1 (+local-suite)\"\ndata_dir = \"{}\"\nbriefings_dir = \"{}\"\n\
+         sync_timeout_ms = 3000\nmcp_hydration_timeout_ms = 1500\nbackfill_delay_ms = {backfill_delay_ms}\n",
+        tmp.path().join("data").display(),
+        tmp.path().join("briefings").display()
+    );
+    fs::write(&path, toml).unwrap();
+    path
+}
+
+#[test]
+fn v041_bookmark_state_machine_saved_ledger_redraw_and_prune() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let mut guard = SelfWriteGuard::new();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let now_ts = Utc::now().timestamp();
+
+    store
+        .ingest_digest_entries(
+            &today,
+            "zh",
+            &[entry(910_001, 1, "收藏状态机测试帖", "用于验证收藏跃迁。")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    let stories = ensure_buckets_pinned(&store, &today, &cfg.triage).unwrap();
+    let today_path = cfg.today_md_path();
+    let md = render_briefing_markdown(&today, &stories, &cfg.triage, &cfg.base_url);
+    atomic_write_if_changed(&today_path, &md, &mut guard).unwrap();
+
+    // 1. `[x]` in today.md (0 -> 1) auto-bookmarks.
+    fs::write(
+        &today_path,
+        md.replace(
+            "- [ ] 展开社区高赞长评 #hn-910001",
+            "- [x] 展开社区高赞长评 #hn-910001",
+        ),
+    )
+    .unwrap();
+    reconcile_briefing_file(&store, None, &cfg, &today, &today_path, &mut guard).unwrap();
+    assert!(store.get_story(910_001).unwrap().unwrap().bookmarked);
+
+    // 2. Un-bookmark in saved.md while today.md still shows `[x]`: no resurrection on later reconciles.
+    let saved_path = cfg.saved_md_path();
+    let saved_raw = fs::read_to_string(&saved_path).unwrap();
+    fs::write(
+        &saved_path,
+        saved_raw.replace("- [x] 已收藏 #hn-910001", "- [ ] 已收藏 #hn-910001"),
+    )
+    .unwrap();
+    assert!(reconcile_saved_bookmarks_file(&store, &cfg, &mut guard).unwrap());
+    assert!(!store.get_story(910_001).unwrap().unwrap().bookmarked);
+
+    // A user edit elsewhere in today.md (still `[x]`) must NOT re-bookmark the story.
+    let still_checked = fs::read_to_string(&today_path).unwrap();
+    fs::write(&today_path, format!("{still_checked}\n")).unwrap();
+    reconcile_briefing_file(&store, None, &cfg, &today, &today_path, &mut guard).unwrap();
+    let st = store.get_story(910_001).unwrap().unwrap();
+    assert!(st.user_checked);
+    assert!(
+        !st.bookmarked,
+        "Repeated [x] in today.md must not resurrect a bookmark removed in saved.md"
+    );
+
+    // 3. Fold in today.md (badge appears because bookmarked && !checked), then remove the bookmark in
+    //    saved.md: a plain reconcile is short-circuited by the self-write guard, a forced redraw is not.
+    store.set_bookmarked(910_001, true).unwrap();
+    let cur = fs::read_to_string(&today_path).unwrap();
+    fs::write(
+        &today_path,
+        cur.replace(
+            "- [x] 展开社区高赞长评 #hn-910001",
+            "- [ ] 展开社区高赞长评 #hn-910001",
+        ),
+    )
+    .unwrap();
+    reconcile_briefing_file(&store, None, &cfg, &today, &today_path, &mut guard).unwrap();
+    assert!(fs::read_to_string(&today_path)
+        .unwrap()
+        .contains("★ 已入收藏夹"));
+
+    store.set_bookmarked(910_001, false).unwrap();
+    reconcile_briefing_file(&store, None, &cfg, &today, &today_path, &mut guard).unwrap();
+    assert!(
+        fs::read_to_string(&today_path)
+            .unwrap()
+            .contains("★ 已入收藏夹"),
+        "Precondition: the self-write guard short-circuits an unchanged today.md"
+    );
+    pressrun::briefing::force_redraw_briefing_file(
+        &store,
+        None,
+        &cfg,
+        &today,
+        &today_path,
+        &mut guard,
+    )
+    .unwrap();
+    assert!(!fs::read_to_string(&today_path)
+        .unwrap()
+        .contains("★ 已入收藏夹"));
+
+    // 4. `reconcile_briefing_file` on saved.md only syncs bookmarks and never renders a briefing into it.
+    store.set_bookmarked(910_001, true).unwrap();
+    reconcile_saved_bookmarks_file(&store, &cfg, &mut guard).unwrap();
+    let ledger = fs::read_to_string(&saved_path).unwrap();
+    fs::write(
+        &saved_path,
+        ledger.replace("- [x] 已收藏 #hn-910001", "- [ ] 已收藏 #hn-910001"),
+    )
+    .unwrap();
+    reconcile_briefing_file(&store, None, &cfg, &today, &saved_path, &mut guard).unwrap();
+    let after = fs::read_to_string(&saved_path).unwrap();
+    assert!(after.starts_with("# Pressrun 永久收藏夹"));
+    assert!(!after.contains("活字晨报"));
+    assert!(!store.get_story(910_001).unwrap().unwrap().bookmarked);
+
+    // 5. Prune drops expired un-bookmarked rows even with a legacy `user_checked = 1`.
+    let old = days_ago(200);
+    store
+        .ingest_digest_entries(
+            &old,
+            "zh",
+            &[entry(910_002, 1, "历史遗留展开帖", "曾被勾选但未收藏。")],
+            1,
+            now_ts - 200 * 86_400,
+        )
+        .unwrap();
+    store.set_user_checked(910_002, true).unwrap();
+    store.set_bookmarked(910_002, false).unwrap();
+    let stats = store.prune_old_records(90, now_ts).unwrap();
+    assert_eq!(stats.stories_deleted, 1);
+    assert!(store.get_story(910_002).unwrap().is_none());
+}
+
+#[test]
+fn v041_saved_ledger_embeds_collapsed_comments_and_rebuttal() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let mut guard = SelfWriteGuard::new();
+    let now_ts = Utc::now().timestamp();
+
+    let detail = parse_story_md(&fixture_str("story_external_50646108.md")).unwrap();
+    assert!(detail.comments_md.is_some());
+    store.apply_story_detail(&detail, None, 36, now_ts).unwrap();
+    store
+        .save_story_rebuttal(
+            detail.id,
+            Some("> ↳ **[二楼回应/补充 · bob](https://news.ycombinator.com/item?id=1)**：反驳内容"),
+            now_ts,
+        )
+        .unwrap();
+    store.set_bookmarked(detail.id, true).unwrap();
+    reconcile_saved_bookmarks_file(&store, &cfg, &mut guard).unwrap();
+
+    let saved = fs::read_to_string(cfg.saved_md_path()).unwrap();
+    assert!(saved.contains("<details>\n<summary>精选社区高赞长评"));
+    assert!(!saved.contains("<details open>"));
+    assert!(saved.contains("二楼回应/补充 · bob"));
+    let first_comment_line = detail
+        .comments_md
+        .as_deref()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    assert!(saved.contains(first_comment_line));
+    // Embedded comments never add checkbox lines that could flip other bookmarks.
+    let (checked, unchecked) = pressrun::briefing::parse_checkbox_states(&saved);
+    assert_eq!(checked.len(), 1);
+    assert!(unchecked.is_empty());
+}
+
+#[test]
+fn v041_strip_hn_html_decodes_once_after_tag_stripping() {
+    let raw = "<p>if x &lt; 0 { return; }</p><p>See <a href=\"https://doc.rust-lang.org/std/vec/?a=1&amp;b=2\" rel=\"nofollow\">Vec&lt;T&gt; docs</a> then compare a &gt; b and keep reading.</p><pre><code>fn f&lt;T: Clone&gt;(x: T) {}</code></pre>tail stays";
+    let clean = strip_hn_html(raw);
+    assert!(clean.contains("if x < 0 { return; }"), "{clean}");
+    assert!(
+        clean.contains("Vec<T> docs (https://doc.rust-lang.org/std/vec/?a=1&b=2)"),
+        "{clean}"
+    );
+    assert!(clean.contains("compare a > b and keep reading."), "{clean}");
+    assert!(clean.contains("fn f<T: Clone>(x: T) {}"), "{clean}");
+    assert!(clean.ends_with("tail stays"), "{clean}");
+
+    // Encoded generics inside an anchor label must not swallow the following text.
+    let anchor_generic = "<a href=\"https://x.dev\">Option&lt;Box&lt;T&gt;&gt;</a> rest of comment";
+    let c2 = strip_hn_html(anchor_generic);
+    assert_eq!(c2, "Option<Box<T>> (https://x.dev) rest of comment");
+}
+
+#[test]
+fn v041_truncate_markdown_safe_brackets_links_and_code_fences() {
+    use pressrun::mcp::truncate_markdown_safe;
+
+    // Ordinary brackets such as `arr[0]` are never treated as an unclosed link.
+    let plain =
+        "Indexing arr[0] and map[key] is fine in this long single line of prose that keeps going";
+    let cut = truncate_markdown_safe(plain, 40);
+    assert!(
+        cut.starts_with("Indexing arr[0] and map[key] is fine"),
+        "{cut}"
+    );
+
+    // A genuinely unclosed link (balanced-paren URL) is backed off entirely, `**` included.
+    let link =
+        "前缀评论内容 **[carol](https://en.wikipedia.org/wiki/Rust_(programming_language))** 后文";
+    let cut_link = truncate_markdown_safe(link, 60);
+    assert!(!cut_link.contains("](https://en.wikipedia"), "{cut_link}");
+    assert!(!cut_link.contains("**…"), "{cut_link}");
+    // When the balanced-paren URL is complete, nothing is backed off.
+    let full = truncate_markdown_safe(link, 80);
+    assert!(full.contains("(programming_language))**"), "{full}");
+
+    // An odd number of ``` fences is closed so later sections are not swallowed.
+    let mut code = String::from("## Section\n```rust\n");
+    for i in 0..40 {
+        code.push_str(&format!("let value_{i} = compute({i});\n"));
+    }
+    code.push_str("```\nafter\n");
+    let cut_code = truncate_markdown_safe(&code, 200);
+    let fences = cut_code
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(fences % 2, 0, "{cut_code}");
+}
+
+#[test]
+fn v041_sql_pushdown_for_short_tokens_radar_filters_and_papers() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let now_ts = Utc::now().timestamp();
+
+    // 130 newer FTS matches for "postgres" lacking the short CJK token, plus one older true match.
+    let recent = days_ago(1);
+    let fillers: Vec<DigestEntry> = (0..130)
+        .map(|i| {
+            entry(
+                920_000 + i,
+                (i + 1) as u32,
+                &format!("Postgres tuning note {i}"),
+                "Vacuum settings.",
+            )
+        })
+        .collect();
+    store
+        .ingest_digest_entries(&recent, "en", &fillers, 1, now_ts)
+        .unwrap();
+    store
+        .ingest_digest_entries(
+            &days_ago(20),
+            "zh",
+            &[entry(929_999, 1, "Postgres 迁移踩坑复盘", "生产事故。")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    let hits = store.search_skeptic("postgres 踩坑", 60, 3).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].story.id, 929_999);
+
+    // Radar: 310 newer non-Show rows must not hide an older Show HN / ratioed / topic match.
+    let noise: Vec<DigestEntry> = (0..310)
+        .map(|i| DigestEntry {
+            score: 500,
+            comments_count: 10,
+            ..entry(
+                930_000 + i,
+                (i + 1) as u32,
+                &format!("Generic news {i}"),
+                "Nothing.",
+            )
+        })
+        .collect();
+    store
+        .ingest_digest_entries(&recent, "en", &noise, 2, now_ts)
+        .unwrap();
+    store
+        .ingest_digest_entries(
+            &days_ago(25),
+            "en",
+            &[DigestEntry {
+                score: 40,
+                comments_count: 90,
+                ..entry(
+                    939_999,
+                    1,
+                    "Show HN: zigzag, a tiny scheduler",
+                    "Ratioed launch.",
+                )
+            }],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    let show = store
+        .search_radar_stories(None, true, false, 60, 5)
+        .unwrap();
+    assert_eq!(show.first().map(|s| s.id), Some(939_999));
+    let ratioed = store
+        .search_radar_stories(None, false, true, 60, 5)
+        .unwrap();
+    assert!(ratioed.iter().any(|s| s.id == 939_999));
+    let topic = store
+        .search_radar_stories(Some("zigzag"), false, false, 60, 5)
+        .unwrap();
+    assert_eq!(topic.len(), 1);
+
+    // Papers: 210 newer unrelated papers must not hide an older topic match.
+    let mut papers_json = Vec::new();
+    for i in 0..210 {
+        papers_json.push(json!({
+            "paper": {"id": format!("2611.{i:05}"), "upvotes": 900},
+            "title": format!("Unrelated paper {i}"),
+            "publishedAt": format!("{}T00:00:00.000Z", days_ago(1)),
+        }));
+    }
+    papers_json.push(json!({
+        "paper": {"id": "2610.99999", "upvotes": 1},
+        "title": "Hyperbolic retrieval for agents",
+        "publishedAt": format!("{}T00:00:00.000Z", days_ago(30)),
+    }));
+    let papers = parse_daily_papers_json(&Value::Array(papers_json).to_string()).unwrap();
+    store.ingest_papers(&recent, &papers, now_ts).unwrap();
+    let found = store
+        .search_radar_papers(Some("hyperbolic"), 60, 5)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].paper_id, "2610.99999");
+}
+
+#[test]
+fn v041_url_subjects_normalize_to_searchable_keys() {
+    use pressrun::mcp::normalize_audit_subject;
+    assert_eq!(
+        normalize_audit_subject("https://github.com/Tokio-RS/Tokio.git"),
+        "github.com/tokio-rs/tokio"
+    );
+    assert_eq!(
+        normalize_audit_subject("HTTPS://www.Example.com/blog/post?x=1"),
+        "example.com"
+    );
+    assert_eq!(normalize_audit_subject("  rust/tokio "), "rust/tokio");
+    assert_eq!(
+        pressrun::parser::extract_searchable_domain("https://gitlab.com/group/proj.git/"),
+        Some("gitlab.com/group/proj".to_string())
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    store
+        .ingest_digest_entries(
+            &days_ago(2),
+            "en",
+            &[DigestEntry {
+                orig_url: Some("https://github.com/acme/widgetdb".into()),
+                orig_domain: Some("github.com/acme/widgetdb".into()),
+                ..entry(
+                    940_001,
+                    1,
+                    "WidgetDB 2.0 released",
+                    "Storage engine rewrite.",
+                )
+            }],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let report = build_skeptic_audit_report(
+        &store,
+        None,
+        &cfg,
+        "https://github.com/acme/widgetdb/tree/main/src",
+        30,
+    )
+    .unwrap();
+    assert!(report.contains("WidgetDB 2.0 released"), "{report}");
+    assert!(report.contains("`github.com/acme/widgetdb`"), "{report}");
+}
+
+#[test]
+fn v041_bilingual_latest_resolved_date_is_monotonic_across_utc_midnight() {
+    let tmp = TempDir::new().unwrap();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let yesterday = days_ago(1);
+    let en = format!(
+        "# Hacker News Daily Digest · {today}\n> language: en\n\n## 1. Fresh Story\n▲ 10 · 💬 2 · [HN](https://news.ycombinator.com/item?id=950001)\nFresh.\n"
+    );
+    let zh = format!(
+        "# Hacker News Daily Digest · {yesterday}\n> language: zh\n\n## 1. 昨日文章\n▲ 300 · 💬 90 · [HN](https://news.ycombinator.com/item?id=950002)\n延迟的中文源。\n"
+    );
+    let (addr, handle) = spawn_route_server(vec![
+        ("/digest/latest.md".into(), en),
+        ("/zh/digest/latest.md".into(), zh),
+    ]);
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let resolved = client.sync_day(&store, &cfg, None, true).unwrap();
+    assert_eq!(
+        resolved, today,
+        "A delayed zh feed must never roll today.md back to yesterday"
+    );
+    drop(client);
+    handle.join().unwrap();
+}
+
+#[test]
+fn v041_radar_cold_start_fetches_feeds_and_seeds_latest_on_demand() {
+    let tmp = TempDir::new().unwrap();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let en = fixture_str("digest_en_2026-11-26.md").replacen(
+        "# Hacker News Daily Digest · 2026-11-26",
+        &format!("# Hacker News Daily Digest · {today}"),
+        1,
+    );
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            "/api/hn-content?type=show&locale=zh".into(),
+            fixture_str("hn_show_zh.json"),
+        ),
+        (
+            "/api/daily-papers-content?locale=zh".into(),
+            fixture_str("daily_papers_zh.json"),
+        ),
+        ("/digest/latest.md".into(), en),
+    ]);
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+
+    // Offline: nothing cached yet.
+    let offline =
+        pressrun::mcp::build_recent_radar_report(&store, None, &cfg, None, "all", 3650).unwrap();
+    assert!(offline.contains("未找到"), "{offline}");
+
+    let client = ZeliClient::new(&cfg).unwrap();
+    let online =
+        pressrun::mcp::build_recent_radar_report(&store, Some(&client), &cfg, None, "all", 3650)
+            .unwrap();
+    assert!(online.contains("Hacker News 高信号项目与讨论"), "{online}");
+    assert!(online.contains("HuggingFace 每日 AI 论文"), "{online}");
+    assert!(store.latest_digest_story_date().unwrap().is_some());
+    drop(client);
+    let seen = handle.join().unwrap();
+    assert!(seen.iter().any(|u| u == "/digest/latest.md"));
+
+    // MCP tool path is wired to the same on-demand client (second call is TTL-cached: no new fetch).
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hn_recent_radar\",\"arguments\":{\"kind\":\"papers\",\"days\":365}}}\n";
+    let mut out = Vec::new();
+    serve_mcp_stdio(Cursor::new(input), &mut out, &store, None, &cfg).unwrap();
+    assert!(String::from_utf8(out)
+        .unwrap()
+        .contains("\"isError\":false"));
+}
+
+#[test]
+fn v041_story_block_escapes_title_emphasis_and_wraps_paren_urls() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let now_ts = Utc::now().timestamp();
+    store
+        .ingest_digest_entries(
+            &today,
+            "en",
+            &[DigestEntry {
+                orig_url: Some("https://en.wikipedia.org/wiki/Rust_(programming_language)".into()),
+                orig_domain: Some("en.wikipedia.org".into()),
+                ..entry(960_001, 1, "Why *ptr and a*b_c matter", "Pointers.")
+            }],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    store
+        .ingest_digest_entries(
+            &today,
+            "zh",
+            &[entry(960_001, 1, "为什么指针很重要", "指针。")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    let stories = ensure_buckets_pinned(&store, &today, &cfg.triage).unwrap();
+    let md = render_briefing_markdown(&today, &stories, &cfg.triage, &cfg.base_url);
+    assert!(
+        md.contains("*Original: Why \\*ptr and a\\*b\\_c matter*"),
+        "{md}"
+    );
+    assert!(
+        md.contains("(<https://en.wikipedia.org/wiki/Rust_(programming_language)>)"),
+        "{md}"
+    );
+    let links = extract_markdown_links(&md);
+    assert!(links
+        .iter()
+        .any(|(_, u)| u == "https://en.wikipedia.org/wiki/Rust_(programming_language)"));
+}
+
+#[test]
+fn v041_tilde_expansion_and_absolute_plist_paths() {
+    let home = pressrun::config::default_home_dir();
+    assert_eq!(
+        pressrun::config::expand_tilde(std::path::Path::new("~/Briefings")),
+        home.join("Briefings")
+    );
+    assert_eq!(
+        pressrun::config::expand_tilde(std::path::Path::new("/abs/~/x")),
+        PathBuf::from("/abs/~/x")
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("c.toml");
+    fs::write(
+        &cfg_path,
+        "data_dir = \"~/pressrun-data\"\nbriefings_dir = \"~/Notes/Briefings\"\n",
+    )
+    .unwrap();
+    let loaded = AppConfig::load(Some(&cfg_path)).unwrap();
+    assert_eq!(loaded.data_dir, home.join("pressrun-data"));
+    assert_eq!(loaded.briefings_dir, home.join("Notes/Briefings"));
+
+    // `service print-plist` writes absolute paths even for relative / `~/` CLI arguments.
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pressrun"))
+        .current_dir(tmp.path())
+        .env("HOME", &fake_home)
+        .args([
+            "--data-dir",
+            "rel/data",
+            "--briefings-dir=~/Briefings",
+            "service",
+            "print-plist",
+            "--bin-path",
+            "./bin/pressrun",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plist = String::from_utf8(out.stdout).unwrap();
+    let cwd = fs::canonicalize(tmp.path()).unwrap();
+    let fake_home_canon = fs::canonicalize(&fake_home).unwrap();
+    assert!(
+        plist.contains(&format!(
+            "<string>{}</string>",
+            cwd.join("rel/data").display()
+        )),
+        "{plist}"
+    );
+    assert!(
+        plist.contains(&format!(
+            "<string>{}</string>",
+            cwd.join("bin/pressrun").display()
+        )),
+        "{plist}"
+    );
+    assert!(
+        plist.contains(&format!(
+            "<string>{}</string>",
+            fake_home.join("Briefings").display()
+        )) || plist.contains(&format!(
+            "<string>{}</string>",
+            fake_home_canon.join("Briefings").display()
+        )),
+        "{plist}"
+    );
+    assert!(!plist.contains("~/"), "{plist}");
+}
+
+#[test]
+fn v041_cli_reconcile_saved_ledger_and_backfill_cache_skip_preserves_archive_checkboxes() {
+    let tmp = TempDir::new().unwrap();
+    let (addr, server) = spawn_route_server(Vec::new());
+    let cfg_path = write_cli_config(&tmp, &addr, 3_000);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let mut guard = SelfWriteGuard::new();
+    let now_ts = Utc::now().timestamp();
+
+    // --- `pressrun reconcile --file saved.md` only syncs bookmarks ---
+    let d1 = days_ago(1);
+    store
+        .ingest_digest_entries(
+            &d1,
+            "zh",
+            &[entry(
+                970_001,
+                1,
+                "归档复选框保留测试",
+                "回填时不应丢失勾选。",
+            )],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    store.set_bookmarked(970_001, true).unwrap();
+    reconcile_saved_bookmarks_file(&store, &cfg, &mut guard).unwrap();
+    let saved_path = cfg.saved_md_path();
+    let ledger = fs::read_to_string(&saved_path).unwrap();
+    fs::write(
+        &saved_path,
+        ledger.replace("- [x] 已收藏 #hn-970001", "- [ ] 已收藏 #hn-970001"),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pressrun"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("reconcile")
+        .arg("--file")
+        .arg(&saved_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = fs::read_to_string(&saved_path).unwrap();
+    assert!(after.starts_with("# Pressrun 永久收藏夹"), "{after}");
+    assert!(!after.contains("活字晨报"));
+    assert!(!store.get_story(970_001).unwrap().unwrap().bookmarked);
+
+    // --- `--backfill-days`: sealed dates skip network + delay, archive `[x]` edits survive ---
+    for n in 1..=3 {
+        let d = days_ago(n);
+        store.mark_digest_synced(&d, "en", true, 1, now_ts).unwrap();
+        store.mark_digest_synced(&d, "zh", true, 1, now_ts).unwrap();
+    }
+    let stories = ensure_buckets_pinned(&store, &d1, &cfg.triage).unwrap();
+    let archive_path = cfg.archive_md_path(&d1);
+    let archive_md = render_briefing_markdown(&d1, &stories, &cfg.triage, &cfg.base_url);
+    fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+    fs::write(
+        &archive_path,
+        archive_md.replace(
+            "- [ ] 展开社区高赞长评 #hn-970001",
+            "- [x] 展开社区高赞长评 #hn-970001",
+        ),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pressrun"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["sync", "--backfill-days", "3"])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_millis(2_500),
+        "Locally sealed dates must skip backfill_delay_ms (took {elapsed:?})"
+    );
+    let archive_after = fs::read_to_string(&archive_path).unwrap();
+    assert!(
+        archive_after.contains("- [x] 展开社区高赞长评 #hn-970001"),
+        "{archive_after}"
+    );
+    assert!(store.get_story(970_001).unwrap().unwrap().user_checked);
+    let seen = server.join().unwrap();
+    assert!(
+        !seen.iter().any(|u| u.contains(&format!("/digest/{d1}.md"))),
+        "Sealed dates must not hit the network: {seen:?}"
     );
 }

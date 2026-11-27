@@ -4,6 +4,7 @@ use std::time::Duration;
 use chrono::Utc;
 
 use crate::config::AppConfig;
+use crate::daemon::is_shutdown_requested;
 use crate::db::{HydrationState, Store};
 use crate::error::{PressrunError, Result};
 use crate::parser::{
@@ -23,7 +24,7 @@ pub enum FetchOutcome {
 /// response sliced mid-codepoint always reports a clear byte-cap error instead of a bogus UTF-8 error.
 pub fn read_bounded_utf8_body<R: Read>(reader: R, max_bytes: u64, url: &str) -> Result<String> {
     let mut bytes = Vec::new();
-    reader
+    ShutdownAwareReader { inner: reader }
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| PressrunError::Http(format!("Failed reading body from {url}: {e}")))?;
@@ -130,7 +131,7 @@ impl ZeliClient {
 
     pub fn sync_day(
         &self,
-        store: &mut Store,
+        store: &Store,
         cfg: &AppConfig,
         target_date: Option<&str>,
         force: bool,
@@ -195,9 +196,7 @@ impl ZeliClient {
             if !force {
                 if let Some((last_ts, _, _)) = state {
                     if now_ts - last_ts < min_interval {
-                        if resolved_date.is_none() {
-                            resolved_date = prev_date;
-                        }
+                        bump_resolved_date(&mut resolved_date, prev_date);
                         continue;
                     }
                 }
@@ -234,7 +233,9 @@ impl ZeliClient {
                         Some(&feed_date),
                         now_ts,
                     )?;
-                    resolved_date = Some(feed_date);
+                    // A delayed sibling locale (e.g. the zh feed still serving yesterday right after
+                    // `00:00 UTC`) must never drag `today.md` back to an older edition.
+                    bump_resolved_date(&mut resolved_date, Some(feed_date));
                 }
                 FetchOutcome::NotModified => {
                     store.record_endpoint_poll_with_date(
@@ -243,9 +244,7 @@ impl ZeliClient {
                         prev_date.as_deref(),
                         now_ts,
                     )?;
-                    if resolved_date.is_none() {
-                        resolved_date = prev_date;
-                    }
+                    bump_resolved_date(&mut resolved_date, prev_date);
                 }
                 FetchOutcome::NotFound => {}
             }
@@ -260,7 +259,7 @@ impl ZeliClient {
         Ok(store.latest_digest_story_date()?.unwrap_or(today_utc))
     }
 
-    pub fn sync_radar_feeds(&self, store: &mut Store, cfg: &AppConfig, force: bool) -> Result<()> {
+    pub fn sync_radar_feeds(&self, store: &Store, cfg: &AppConfig, force: bool) -> Result<()> {
         let now_ts = Utc::now().timestamp();
         let today_utc = Utc::now().format("%Y-%m-%d").to_string();
 
@@ -355,6 +354,33 @@ impl ZeliClient {
                     .map(|s| s.hydration_state)
                     .unwrap_or(HydrationState::DigestOnly))
             }
+        }
+    }
+}
+
+/// Keeps the resolved edition date monotonic across the bilingual `latest.md` feeds:
+/// `resolved = max(resolved, candidate)` (ISO `YYYY-MM-DD` strings order lexicographically).
+fn bump_resolved_date(resolved: &mut Option<String>, candidate: Option<String>) {
+    if let Some(c) = candidate {
+        if resolved.as_deref().is_none_or(|r| c.as_str() > r) {
+            *resolved = Some(c);
+        }
+    }
+}
+
+/// Wraps an HTTP body reader so a `SIGTERM` / `SIGINT` delivered mid-read (surfacing as `EINTR`
+/// now that handlers are installed without `SA_RESTART`) aborts the read instead of being retried.
+struct ShutdownAwareReader<R> {
+    inner: R,
+}
+
+impl<R: Read> Read for ShutdownAwareReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown_requested() => {
+                Err(std::io::Error::other("shutdown requested"))
+            }
+            other => other,
         }
     }
 }

@@ -2,62 +2,124 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-单二进制 Hacker News **本地“活字晨报”守护进程**（`today.md` + `saved.md`）与 **生产踩坑护栏 MCP Server**（`stdio` JSON-RPC 2.0）。底层基于 [Zeli](https://zeli.app/zh/docs) 双语镜像与 [HN Algolia API](https://hn.algolia.com/api) 长尾及二级评论回退构建。
+单二进制的 Hacker News **本地“活字晨报”守护进程**（`today.md` + `saved.md`）与 **生产踩坑审视 MCP Server**（stdio JSON-RPC 2.0）。双语日报与评论译文来自 [Zeli](https://zeli.app/zh/docs)，长尾帖子与二级评论由官方 [HN Algolia API](https://hn.algolia.com/api) 兜底。
 
-## 核心特性
+## 为什么用 pressrun？
 
-1. **活字定版晨报（`today.md`）与晨间 24h 余温结转**：
-   - 将英文（`/digest/*.md`）与中文（`/zh/digest/*.md`）日报按 HN `item_id` 合并进单一本地 SQLite WAL 数据库。
-   - 首次入库即锁定栏目分桶（焦点深读 / 社区激辩 / 全榜定版 / 泛快讯折叠）与 `(印次, 顺位)`，后续整点刷新只原地更新分数与热度徽章，绝不打乱阅读视线；跨 `00:00 UTC` 早高峰新帖不足时自动附带昨日焦点结转。
-2. **编辑器内 `[x]` 交互展开与永久收藏解耦（`saved.md`）**：
-   - 在 Obsidian、Vim、VS Code 或任意编辑器中将 `- [ ] 展开社区高赞长评 #hn-{id}` 改为 `[x]` 保存，后台 `FSEvents` 监听（60ms 防抖合并）即刻按需拉取精选长评译文展开，并自动将该帖沉淀至 `saved.md`；看后在 `today.md` 改回 `[ ]` 仅收起折叠块，不会丢失收藏。
-3. **Coding Agent 生产踩坑护栏（`pressrun mcp`）**：
-   - 仅暴露 `hn_skeptic_audit` 与 `hn_recent_radar` 两个高信噪比工具（自适应 `NDJSON` 与 `Content-Length` 双帧协议），并发拉取 Zeli 长评与 Algolia 二楼作者辟谣，本地未收录的长尾库自动回退检索 Algolia 主帖与 `Ask HN` 评论全文并落库缓存。
+1. **定版晨报（`today.md`），阅读位置不乱跳。** 英文与中文日报按 HN `item_id` 合并进同一个本地 SQLite WAL 库。每篇帖子在首次入库时就固定栏目（焦点深读 / 社区激辩 / 全榜定版 / 折叠快讯）和顺位，之后整点刷新只更新分数和热度徽章，不会打乱阅读位置。
+2. **用 `[x]` 展开长评，收藏长期保留（`saved.md`）。** 在 Obsidian、Vim、VS Code、Zed 等任意编辑器里，把 `- [ ] 展开社区高赞长评 #hn-{id}` 改成 `[x]` 并保存，pressrun 就会拉取精选长评译文展开，同时把该帖存进 `saved.md`。在 `today.md` 改回 `[ ]` 只是收起评论；在 `saved.md` 改回 `[ ]` 才会移出收藏。
+3. **给 Coding Agent 的踩坑核查（`pressrun mcp`）。** 两个专注的 MCP 工具，让 Claude Code、Cursor、Codex 在推荐某个库或服务之前，先查一查 HN 上真实的生产事故复盘、维护者回应、基准测试质疑和 Ask HN 实战经验。
 
-## 极简工程约束
+## 安装
 
-- **零异步运行时、零 SDK 膨胀**：纯同步 Rust 实现（`rusqlite` 内嵌 SQLite FTS5 `trigram` + `ureq` Keep-Alive 连接池 + `std::thread::scope`），仅 11 个直接依赖，单二进制开箱即用。
-- **生产级常驻可靠性**：`flock` 单实例排他锁、`SIGTERM`/`SIGINT` WAL 刷盘优雅退出、`O_APPEND` 防稀疏空洞日志轮转、笔记本休眠唤醒指数退避重连，自带 `pressrun status`（`doctor`）诊断与 `pressrun prune` 冷数据清理。
+### 预编译二进制（推荐）
 
-## 安装与快速上手
+从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-git clone https://github.com/hxddh/pressrun.git
-cd pressrun
-cargo install --path .
-
-# 回填最近 30 天双语不可变归档并同步技术雷达
-pressrun sync --backfill-days 30 --with-radar
-
-# 查看守护进程与本地归档健康度（支持 --json）
-pressrun status
-
-# 终端审计技术栈踩坑记录（支持 rust/tokio 等复合词与中英文混搜）
-pressrun audit "rust/tokio" --days 90
-pressrun radar --kind all --days 14
+VERSION=v0.4.1
+TARGET=aarch64-apple-darwin   # 按你的平台选择
+curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
+curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf "pressrun-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   # 或 /usr/local/bin
 ```
 
-## macOS `launchd` 后台常驻配置
+### 使用 Cargo
 
 ```bash
-pressrun service install-launchd
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.1
+```
+
+## 快速上手
+
+```bash
+pressrun sync --backfill-days 30 --with-radar   # 回填最近 30 天双语归档，并同步 Show HN / 每日论文雷达
+pressrun status                                 # 守护进程、归档覆盖与上游轮询状态
+pressrun audit "rust/tokio" --days 90           # 审视某个库的踩坑记录（支持 slug、URL、中英文）
+pressrun radar --kind show --days 14            # 近期 Show HN 新项目
+```
+
+## 文件位置
+
+| 内容 | 默认路径 | 覆盖方式 |
+|---|---|---|
+| 晨报 | `~/Briefings/today.md` | `briefings_dir` / `--briefings-dir` |
+| 收藏夹 | `~/Briefings/saved.md` | 同上 |
+| 每日归档 | `~/Briefings/archive/YYYY-MM-DD.md` | 同上 |
+| SQLite 数据库 | `~/.local/share/pressrun/pressrun.sqlite3` | `data_dir` / `--data-dir` |
+| 配置文件（可选） | `~/.config/pressrun/config.toml` | `--config` |
+| 守护进程日志 | `~/Library/Logs/pressrun/`（macOS）· `<data_dir>/logs/`（Linux） | |
+
+可以从 [`config.example.toml`](config.example.toml) 开始配置。配置值和命令行路径参数中开头的 `~/` 会自动展开。环境变量 `PRESSRUN_BASE_URL`、`PRESSRUN_ALGOLIA_URL`、`PRESSRUN_USER_AGENT` 会覆盖对应的配置项。
+
+**在 Obsidian 里阅读：** 把 `briefings_dir` 指向 vault 内的一个文件夹：
+
+```toml
+# ~/.config/pressrun/config.toml
+briefings_dir = "~/Obsidian/MyVault/Briefings"
+```
+
+照常在 Obsidian 里勾选复选框即可，`--watch` 守护进程会在一秒内响应每次保存。
+
+## macOS launchd 后台常驻
+
+```bash
+pressrun service install-launchd   # 写入 ~/Library/LaunchAgents/local.pressrun.daemon.plist（均为绝对路径）
 launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"
 launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
 ```
 
-## MCP 配置（Claude Code / Cursor / Codex）
+卸载：`launchctl bootout gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"`。[`contrib/launchd/`](contrib/launchd/local.pressrun.daemon.plist) 里有可手动编辑的模板。
+
+## 命令速查
+
+全局参数（所有子命令都可用）：`--config`、`--data-dir`、`--briefings-dir`、`--base-url`、`--user-agent`。
+
+| 命令 | 用途 | 主要参数 |
+|---|---|---|
+| `sync` | 同步双语日报，写入 `today.md` 与 `archive/` | `--date`、`--backfill-days N`、`--with-radar`、`--force`、`--watch`、`--interval-secs`（≥ 900） |
+| `reconcile` | 应用一次复选框修改（默认 `today.md`；对 `saved.md` 只同步收藏） | `--file`、`--date` |
+| `audit <subject>` | 审视某个库、服务、域名、仓库 slug、URL 或 CVE 的社区踩坑 | `--days`（180）、`--offline` |
+| `radar` | 近期 Show HN、高争议讨论与每日论文 | `--topic`、`--kind all\|show\|papers\|ratioed`、`--days`（14）、`--offline` |
+| `status`（`doctor`） | 守护进程、数据库、工作区与日志诊断 | `--json` |
+| `prune` | 删除 N 天前未收藏的帖子、论文与 Algolia 缓存 | `--keep-days`（90，最少 7） |
+| `mcp` | 以 stdio 方式运行 MCP Server | `--offline` |
+| `service print-plist` / `install-launchd` | 打印或安装 macOS LaunchAgent | `--label`、`--bin-path`、`--output`、`--interval-secs` |
+
+## MCP 配置
 
 ```json
 {
   "mcpServers": {
-    "pressrun": {
-      "command": "pressrun",
-      "args": ["mcp"]
-    }
+    "pressrun": { "command": "pressrun", "args": ["mcp"] }
   }
 }
 ```
 
+| 工具 | 参数 | 返回内容 |
+|---|---|---|
+| `hn_skeptic_audit` | `subject`（字符串，必填；名称、slug、`http(s)://` URL 或 CVE），`days`（整数，默认 180，范围 1–3650） | 最相关的 HN 讨论：摘要、精选长评、二级回应与关联论文；本地归档无匹配时回退到 HN Algolia |
+| `hn_recent_radar` | `topic`（字符串，可选），`kind`（`all` · `show` · `papers` · `ratioed`，默认 `all`），`days`（整数，默认 14，范围 1–365） | 近期 Show HN 新项目、高争议讨论与每日论文（优先列出开源仓库） |
+
+两个工具都返回 Markdown。除非以 `pressrun mcp --offline` 运行，缺失或过期的数据会按需从上游拉取。
+
+## 设计取舍
+
+- **纯同步、体积小。** 不用异步运行时，不引入 SDK：`rusqlite`（内嵌 SQLite，FTS5 trigram 索引）、带连接池的 `ureq`、`notify`、`clap`。共 11 个直接依赖，一个自包含的二进制。
+- **为 launchd 常驻而设计。** `flock` 单实例锁、收到 `SIGTERM` / `SIGINT` 时做 WAL checkpoint、`O_APPEND` 安全的日志轮转、`00:00 UTC` 后 24 小时内带上昨日焦点，以及 Wi-Fi 唤醒后的指数退避重试。
+
+## 开发
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+架构红线与贡献约定见 [`AGENTS.md`](AGENTS.md)。
+
 ## 数据归因与开源协议
 
-摘要与精选评论译文数据源于 [Zeli](https://zeli.app/zh/docs)，长尾帖子与二级回复数据源于 [Hacker News Algolia API](https://hn.algolia.com/api)。本项目基于 [MIT License](LICENSE) 开源。
+摘要与评论译文来自 [Zeli](https://zeli.app/zh/docs)，长尾帖子与二级回复来自 [Hacker News Algolia API](https://hn.algolia.com/api)。本项目以 [MIT License](LICENSE) 开源。

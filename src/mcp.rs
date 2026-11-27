@@ -6,13 +6,14 @@ use serde_json::{json, Value};
 
 use crate::algolia::{
     fetch_algolia_long_tail_bundle, fetch_top_comment_rebuttal_with_agent,
-    first_comment_id_in_markdown, format_rebuttal_markdown_line, AlgoliaLongTailBundle,
+    first_comment_id_in_markdown, format_rebuttal_markdown_line,
+    splice_rebuttal_line_under_first_comment, AlgoliaLongTailBundle,
 };
 use crate::client::{FetchOutcome, ZeliClient};
 use crate::config::{AppConfig, APP_NAME};
 use crate::db::{HydrationState, PaperRecord, SkepticHit, Store, StoryRecord};
 use crate::error::{PressrunError, Result};
-use crate::parser::parse_story_md;
+use crate::parser::{extract_searchable_domain, parse_story_md};
 
 const MAX_OUTPUT_CHARS: usize = 5_800;
 pub const MAX_MCP_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -32,7 +33,8 @@ pub fn build_skeptic_audit_report(
     subject: &str,
     days: u32,
 ) -> Result<String> {
-    let subject_trimmed = subject.trim();
+    let normalized_subject = normalize_audit_subject(subject);
+    let subject_trimmed = normalized_subject.as_str();
     if subject_trimmed.is_empty() {
         return Ok("参数错误：`subject` 不能为空。".to_string());
     }
@@ -219,6 +221,21 @@ pub fn build_skeptic_audit_report(
     ))
 }
 
+/// Turns `http(s)://` URL subjects into the same searchable key the archive stores in `orig_domain`
+/// (`github.com/owner/repo` without `.git`, or the bare host), leaving every other subject untouched.
+pub fn normalize_audit_subject(subject: &str) -> String {
+    let trimmed = subject.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let scheme_len = if lower.starts_with("https://") { 8 } else { 7 };
+        let canonical = format!("{}{}", &lower[..scheme_len], &trimmed[scheme_len..]);
+        if let Some(key) = extract_searchable_domain(&canonical) {
+            return key;
+        }
+    }
+    trimmed.to_string()
+}
+
 fn should_refresh_rebuttal(story: &StoryRecord, now_ts: i64) -> bool {
     if story.rebuttal_fetched_at == 0 {
         return true;
@@ -231,6 +248,7 @@ fn should_refresh_rebuttal(story: &StoryRecord, now_ts: i64) -> bool {
 
 pub fn build_recent_radar_report(
     store: &Store,
+    client: Option<&ZeliClient>,
     cfg: &AppConfig,
     topic: Option<&str>,
     kind: &str,
@@ -238,6 +256,20 @@ pub fn build_recent_radar_report(
 ) -> Result<String> {
     let include_stories = matches!(kind, "all" | "show" | "ratioed");
     let include_papers = matches!(kind, "all" | "papers");
+
+    // Cold-start hydration: when online, refresh the radar feeds on demand (each endpoint is
+    // TTL-gated inside `sync_radar_feeds`, so warm caches cost no network), and seed one
+    // `latest.md` edition when the archive is still empty and stories were requested.
+    if let Some(cli) = client.filter(|_| include_stories || include_papers) {
+        if let Err(e) = cli.sync_radar_feeds(store, cfg, false) {
+            eprintln!("[{APP_NAME}] radar on-demand sync warning: {e}");
+        }
+        if include_stories && store.latest_digest_story_date()?.is_none() {
+            if let Err(e) = cli.sync_day(store, cfg, None, false) {
+                eprintln!("[{APP_NAME}] radar latest.md seed warning: {e}");
+            }
+        }
+    }
 
     let stories = if include_stories {
         store.search_radar_stories(topic, kind == "show", kind == "ratioed", days, 5)?
@@ -527,7 +559,7 @@ fn handle_rpc_request(
                         .map(|d| d.clamp(1, 365) as u32)
                         .unwrap_or(14);
 
-                    match build_recent_radar_report(store, cfg, topic, kind, days) {
+                    match build_recent_radar_report(store, client, cfg, topic, kind, days) {
                         Ok(text) => tool_ok(id, text),
                         Err(e) => tool_err(id, format!("Radar query failed: {e}")),
                     }
@@ -567,18 +599,6 @@ fn tool_err(id: Value, message: String) -> Value {
             "isError": true
         }
     })
-}
-
-fn splice_rebuttal_line_under_first_comment(c_md: &str, reb_md: Option<&str>) -> String {
-    let Some(r_line) = reb_md.filter(|s| !s.is_empty()) else {
-        return c_md.to_string();
-    };
-    if let Some(split_pos) = c_md.find("\n\n**[") {
-        let (first_block, rest) = c_md.split_at(split_pos);
-        format!("{first_block}\n{r_line}{rest}")
-    } else {
-        format!("{c_md}\n{r_line}")
-    }
 }
 
 fn append_related_papers_section(out: &mut String, papers: &[PaperRecord]) {
@@ -857,8 +877,11 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Truncates multi-line Markdown cleanly without slicing midway through `[label](https://...)` links
-/// or `**[author](...)` headers.
+/// Truncates multi-line Markdown cleanly:
+/// - snaps back to the last complete line when it lies within the trailing 25% of the budget;
+/// - otherwise only backs off when the cut lands inside a genuinely unclosed `[label](url` link
+///   (balanced-parenthesis URLs supported), never on ordinary brackets such as `arr[0]`;
+/// - closes an odd number of ```` ``` ```` fences so a dangling code block never swallows later sections.
 pub fn truncate_markdown_safe(s: &str, max_chars: usize) -> String {
     let mut iter = s.chars();
     let mut head: String = iter.by_ref().take(max_chars).collect();
@@ -866,25 +889,100 @@ pub fn truncate_markdown_safe(s: &str, max_chars: usize) -> String {
         return head;
     }
 
-    // Prefer snapping back to the last complete line if within the trailing 25% of `head`
     let min_keep_bytes = (head.len() * 3) / 4;
     if let Some(nl_pos) = head.rfind('\n').filter(|&p| p >= min_keep_bytes) {
         head.truncate(nl_pos);
-        return format!("{head}\n…");
+        let mut out = head;
+        close_dangling_code_fence(&mut out);
+        out.push_str("\n…");
+        return out;
     }
 
-    // Otherwise ensure we never cut inside an unclosed `[label](url` Markdown construct
-    if let Some(last_open) = head.rfind('[') {
-        let after = &head[last_open..];
-        let unclosed_link = !after.contains(')');
-        if unclosed_link {
-            let cut_at = head[..last_open]
-                .strip_suffix("**")
-                .map(str::len)
-                .unwrap_or(last_open);
-            head.truncate(cut_at);
+    if let Some(cut_at) = unclosed_link_start(&head) {
+        head.truncate(cut_at);
+    }
+    let mut out = format!("{}…", head.trim_end());
+    close_dangling_code_fence(&mut out);
+    out
+}
+
+/// Returns the byte offset where a trailing, still-open Markdown link begins (including a preceding
+/// `**` bold marker), or `None` when every `[label](url)` in `s` is closed.
+fn unclosed_link_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut search_end = s.len();
+    while let Some(rel) = s[..search_end].rfind("](") {
+        let url_part = &s[rel + 2..];
+        let mut depth = 0usize;
+        let mut closed = false;
+        let bare_url = match url_part.strip_prefix('<') {
+            Some(angle) => {
+                closed = angle.contains(">)");
+                ""
+            }
+            None => url_part,
+        };
+        for ch in bare_url.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    closed = true;
+                    break;
+                }
+                ')' => depth -= 1,
+                c if c.is_whitespace() => {
+                    // Whitespace ends a bare link destination: this `](` was not a real link.
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if closed {
+            break;
+        }
+        // Walk backwards from `]` to its matching `[` (nested label brackets supported).
+        let mut level = 0usize;
+        let mut open_at = None;
+        for idx in (0..rel).rev() {
+            match bytes[idx] {
+                b']' => level += 1,
+                b'[' if level == 0 => {
+                    open_at = Some(idx);
+                    break;
+                }
+                b'[' => level -= 1,
+                b'\n' => break,
+                _ => {}
+            }
+        }
+        match open_at {
+            Some(open) => {
+                let start = s[..open].strip_suffix("**").map_or(open, str::len);
+                return Some(start);
+            }
+            None => search_end = rel,
         }
     }
 
-    format!("{}…", head.trim_end())
+    // A cut inside a bold `**[author` comment header (label never closed) is dropped as well.
+    if let Some(open) = s.rfind("**[") {
+        if !s[open..].contains(']') {
+            return Some(open);
+        }
+    }
+    None
+}
+
+fn close_dangling_code_fence(out: &mut String) {
+    let fences = out
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    if fences % 2 == 1 {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```");
+    }
 }

@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example macOS LaunchAgent for the pressrun background daemon (sync + watch).
+
+  Recommended: let pressrun generate this file with your real, absolute paths:
+      pressrun service install-launchd        # writes ~/Library/LaunchAgents/local.pressrun.daemon.plist
+      pressrun service print-plist            # or print it to stdout to review first
+
+  To use this template by hand, replace every /Users/<you> with your home directory
+  (launchd does not expand `~`), then:
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.pressrun.daemon.plist
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -8,9 +19,9 @@
     <array>
         <string>/opt/homebrew/bin/pressrun</string>
         <string>--data-dir</string>
-        <string>/var/tmp/pressrun/data</string>
+        <string>/Users/&lt;you&gt;/.local/share/pressrun</string>
         <string>--briefings-dir</string>
-        <string>/var/tmp/pressrun/Briefings</string>
+        <string>/Users/&lt;you&gt;/Briefings</string>
         <string>sync</string>
         <string>--with-radar</string>
         <string>--watch</string>
@@ -20,10 +31,10 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>HOME</key>
-        <string>/var/tmp/pressrun</string>
+        <string>/Users/&lt;you&gt;</string>
     </dict>
     <key>WorkingDirectory</key>
-    <string>/var/tmp/pressrun</string>
+    <string>/Users/&lt;you&gt;</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -38,8 +49,8 @@
     <key>LowPriorityIO</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/var/tmp/pressrun/data/logs/pressrun.out.log</string>
+    <string>/Users/&lt;you&gt;/Library/Logs/pressrun/pressrun.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/var/tmp/pressrun/data/logs/pressrun.err.log</string>
+    <string>/Users/&lt;you&gt;/Library/Logs/pressrun/pressrun.err.log</string>
 </dict>
 </plist>

@@ -432,6 +432,8 @@ pub fn parse_hn_content_json(raw: &str) -> Result<Vec<HnContentItem>> {
     Ok(serde_json::from_str(raw)?)
 }
 
+/// Normalizes an `http(s)://` URL into a searchable key: `github.com/owner/repo` (also GitLab /
+/// Codeberg, with any trailing `.git` stripped) or the bare lower-cased host without `www.`.
 pub fn extract_searchable_domain(url: &str) -> Option<String> {
     let trimmed = strip_angle_brackets(url.trim());
     let without_scheme = trimmed
@@ -452,7 +454,8 @@ pub fn extract_searchable_domain(url: &str) -> Option<String> {
         return None;
     }
     if host == "github.com" || host == "gitlab.com" || host == "codeberg.org" {
-        if let (Some(owner), Some(repo)) = (segs.next(), segs.next()) {
+        if let (Some(owner), Some(repo_raw)) = (segs.next(), segs.next()) {
+            let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
             if !owner.is_empty() && !repo.is_empty() {
                 return Some(format!("{host}/{owner}/{repo}").to_ascii_lowercase());
             }
