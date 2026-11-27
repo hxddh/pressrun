@@ -5,11 +5,11 @@ use chrono::Utc;
 use serde_json::{json, Value};
 
 use crate::algolia::{
-    fetch_algolia_long_tail_bundle, fetch_top_comment_rebuttal_with_agent,
+    compact_inline_markdown, fetch_algolia_long_tail_bundle, fetch_top_comment_rebuttal_with_agent,
     first_comment_id_in_markdown, format_rebuttal_markdown_line,
     splice_rebuttal_line_under_first_comment, AlgoliaLongTailBundle,
 };
-use crate::client::{FetchOutcome, ZeliClient};
+use crate::client::{FetchOutcome, RadarFeeds, ZeliClient};
 use crate::config::{AppConfig, APP_NAME};
 use crate::db::{HydrationState, PaperRecord, SkepticHit, Store, StoryRecord};
 use crate::error::{PressrunError, Result};
@@ -41,7 +41,7 @@ pub fn build_skeptic_audit_report(
 
     let now_ts = Utc::now().timestamp();
     let related_papers = store
-        .search_radar_papers(Some(subject_trimmed), days, 2)
+        .search_related_papers(subject_trimmed, days, 2)
         .unwrap_or_default();
     let mut hits = store.search_skeptic(subject_trimmed, days, 3)?;
 
@@ -246,6 +246,16 @@ fn should_refresh_rebuttal(story: &StoryRecord, now_ts: i64) -> bool {
     now_ts - story.rebuttal_fetched_at >= 900
 }
 
+/// Builds the radar report. When `client` is set, only the feeds `kind` needs are refreshed
+/// on demand (TTL-gated) with `fetch_timeout_ms` per request: MCP passes the short
+/// `mcp_hydration_timeout_ms`, the CLI passes `sync_timeout_ms`.
+///
+/// | `kind`    | Show HN feed | Daily Papers feed | seed `latest.md` when no digest yet |
+/// |-----------|--------------|-------------------|-------------------------------------|
+/// | `all`     | yes          | yes               | yes                                 |
+/// | `show`    | yes          | no                | no                                  |
+/// | `papers`  | no           | yes               | no                                  |
+/// | `ratioed` | no           | no                | yes                                 |
 pub fn build_recent_radar_report(
     store: &Store,
     client: Option<&ZeliClient>,
@@ -253,19 +263,23 @@ pub fn build_recent_radar_report(
     topic: Option<&str>,
     kind: &str,
     days: u32,
+    fetch_timeout_ms: u64,
 ) -> Result<String> {
     let include_stories = matches!(kind, "all" | "show" | "ratioed");
     let include_papers = matches!(kind, "all" | "papers");
 
-    // Cold-start hydration: when online, refresh the radar feeds on demand (each endpoint is
-    // TTL-gated inside `sync_radar_feeds`, so warm caches cost no network), and seed one
-    // `latest.md` edition when the archive is still empty and stories were requested.
-    if let Some(cli) = client.filter(|_| include_stories || include_papers) {
-        if let Err(e) = cli.sync_radar_feeds(store, cfg, false) {
-            eprintln!("[{APP_NAME}] radar on-demand sync warning: {e}");
+    if let Some(cli) = client {
+        let feeds = RadarFeeds {
+            show: matches!(kind, "all" | "show"),
+            papers: include_papers,
+        };
+        if feeds.show || feeds.papers {
+            if let Err(e) = cli.sync_radar_feeds_with(store, false, feeds, fetch_timeout_ms) {
+                eprintln!("[{APP_NAME}] radar on-demand sync warning: {e}");
+            }
         }
-        if include_stories && store.latest_digest_story_date()?.is_none() {
-            if let Err(e) = cli.sync_day(store, cfg, None, false) {
+        if matches!(kind, "all" | "ratioed") && store.latest_digest_story_date()?.is_none() {
+            if let Err(e) = cli.sync_day_with_timeout(store, None, false, fetch_timeout_ms) {
                 eprintln!("[{APP_NAME}] radar latest.md seed warning: {e}");
             }
         }
@@ -453,10 +467,8 @@ fn handle_rpc_request(
 ) -> Value {
     match method {
         "initialize" => {
-            let client_proto = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("2024-11-05");
+            let client_proto =
+                negotiate_protocol_version(params.get("protocolVersion").and_then(Value::as_str));
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -484,6 +496,7 @@ fn handle_rpc_request(
                 "tools": [
                     {
                         "name": "hn_skeptic_audit",
+                        "annotations": tool_annotations("HN Skeptic Audit", client.is_some()),
                         "description": "Search bilingual Hacker News archives, top engineer comments (via Zeli), cached 2nd-level rebuttals, long-tail Algolia stories & Ask HN comments, and related open-source papers for real-world production postmortems, benchmark critiques, security lags, and billing gotchas before adopting a library, runtime, or service.",
                         "inputSchema": {
                             "type": "object",
@@ -503,6 +516,7 @@ fn handle_rpc_request(
                     },
                     {
                         "name": "hn_recent_radar",
+                        "annotations": tool_annotations("HN Recent Radar", client.is_some()),
                         "description": "Query recent Show HN launches, high-controversy engineering threads, and HuggingFace daily AI papers (highlighting open-source githubRepo links and author participation).",
                         "inputSchema": {
                             "type": "object",
@@ -559,7 +573,15 @@ fn handle_rpc_request(
                         .map(|d| d.clamp(1, 365) as u32)
                         .unwrap_or(14);
 
-                    match build_recent_radar_report(store, client, cfg, topic, kind, days) {
+                    match build_recent_radar_report(
+                        store,
+                        client,
+                        cfg,
+                        topic,
+                        kind,
+                        days,
+                        cfg.mcp_hydration_timeout_ms,
+                    ) {
                         Ok(text) => tool_ok(id, text),
                         Err(e) => tool_err(id, format!("Radar query failed: {e}")),
                     }
@@ -577,6 +599,31 @@ fn handle_rpc_request(
             "error": { "code": -32601, "message": format!("Method not found: {other}") }
         }),
     }
+}
+
+/// MCP protocol revisions this server implements, newest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Echoes the client's requested revision when supported; otherwise (or when absent) answers with
+/// the newest revision this server supports, as the MCP lifecycle spec prescribes.
+pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|r| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|v| **v == r))
+        .copied()
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
+
+/// Tool annotations: both tools only read (and cache) public HN data. `openWorldHint` reflects
+/// whether upstream network access is enabled (`pressrun mcp` vs `pressrun mcp --offline`).
+fn tool_annotations(title: &str, online: bool) -> Value {
+    json!({
+        "title": title,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": online
+    })
 }
 
 fn tool_ok(id: Value, text: String) -> Value {
@@ -696,7 +743,8 @@ fn format_skeptic_hits(
     append_related_papers_section(&mut out, related_papers);
 
     if out.chars().count() > MAX_OUTPUT_CHARS {
-        out = truncate_markdown_safe(&out, MAX_OUTPUT_CHARS);
+        // The budget notice carries its own `…`, so truncate without the default ellipsis.
+        out = truncate_markdown_inner(&out, MAX_OUTPUT_CHARS, false);
         out.push_str("\n\n…（已按上下文预算截断）");
     }
 
@@ -743,14 +791,14 @@ fn format_algolia_fallback_bundle(
                 out.push_str(&format!(
                     "  **[{}]({c_url})**：{}\n",
                     c.author,
-                    truncate_chars(&c.text.replace('\n', " "), 320)
+                    compact_inline_markdown(&c.text, 320)
                 ));
                 if let Some(ref reb) = c.top_reply {
                     let r_url = format!("https://news.ycombinator.com/item?id={}", reb.comment_id);
                     out.push_str(&format!(
                         "  > ↳ **[二楼回应 · {}]({r_url})**：{}\n",
                         reb.author,
-                        truncate_chars(&reb.body.replace('\n', " "), 240)
+                        compact_inline_markdown(&reb.body, 240)
                     ));
                 }
             }
@@ -768,7 +816,7 @@ fn format_algolia_fallback_bundle(
                 c.author,
                 c.story_title,
                 c.created_date,
-                truncate_chars(&c.text.replace('\n', " "), 360)
+                compact_inline_markdown(&c.text, 360)
             ));
         }
         out.push('\n');
@@ -878,11 +926,16 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Truncates multi-line Markdown cleanly:
-/// - snaps back to the last complete line when it lies within the trailing 25% of the budget;
+/// - snaps back to the last complete line when it lies within the trailing 25% of the budget, and
+///   drops a trailing orphan comment header (`**[author](url)**` whose body was cut away);
 /// - otherwise only backs off when the cut lands inside a genuinely unclosed `[label](url` link
 ///   (balanced-parenthesis URLs supported), never on ordinary brackets such as `arr[0]`;
-/// - closes an odd number of ```` ``` ```` fences so a dangling code block never swallows later sections.
+/// - closes a dangling ```` ``` ```` fence with the same indentation / `>` quote prefix it opened with.
 pub fn truncate_markdown_safe(s: &str, max_chars: usize) -> String {
+    truncate_markdown_inner(s, max_chars, true)
+}
+
+fn truncate_markdown_inner(s: &str, max_chars: usize, with_ellipsis: bool) -> String {
     let mut iter = s.chars();
     let mut head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_none() {
@@ -892,18 +945,40 @@ pub fn truncate_markdown_safe(s: &str, max_chars: usize) -> String {
     let min_keep_bytes = (head.len() * 3) / 4;
     if let Some(nl_pos) = head.rfind('\n').filter(|&p| p >= min_keep_bytes) {
         head.truncate(nl_pos);
-        let mut out = head;
-        close_dangling_code_fence(&mut out);
-        out.push_str("\n…");
-        return out;
+        drop_trailing_orphan_headers(&mut head);
+        close_dangling_code_fence(&mut head);
+        if with_ellipsis {
+            head.push_str("\n…");
+        }
+        return head;
     }
 
     if let Some(cut_at) = unclosed_link_start(&head) {
         head.truncate(cut_at);
     }
-    let mut out = format!("{}…", head.trim_end());
+    let mut out = head.trim_end().to_string();
+    if with_ellipsis {
+        out.push('…');
+    }
     close_dangling_code_fence(&mut out);
     out
+}
+
+/// Removes trailing lines that are only a comment header such as `**[alice](https://…)**`
+/// (optionally indented / quoted / followed by `：`), whose body did not survive truncation.
+fn drop_trailing_orphan_headers(head: &mut String) {
+    loop {
+        let trimmed_len = head.trim_end().len();
+        head.truncate(trimmed_len);
+        let line_start = head.rfind('\n').map_or(0, |p| p + 1);
+        let line = head[line_start..].trim_start_matches([' ', '>']).trim_end();
+        let core = line.trim_end_matches(['：', ':']);
+        let is_orphan_header = core.starts_with("**[") && core.ends_with(")**");
+        if !is_orphan_header || line_start == 0 {
+            return;
+        }
+        head.truncate(line_start);
+    }
 }
 
 /// Returns the byte offset where a trailing, still-open Markdown link begins (including a preceding
@@ -975,14 +1050,23 @@ fn unclosed_link_start(s: &str) -> Option<usize> {
 }
 
 fn close_dangling_code_fence(out: &mut String) {
-    let fences = out
-        .lines()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
-    if fences % 2 == 1 {
+    // Track the prefix (indentation and `>` quote markers) of the currently open fence.
+    let mut open_prefix: Option<String> = None;
+    for line in out.lines() {
+        let rest = line.trim_start_matches([' ', '>']);
+        if rest.starts_with("```") {
+            let prefix = &line[..line.len() - rest.len()];
+            open_prefix = match open_prefix {
+                Some(_) => None,
+                None => Some(prefix.to_string()),
+            };
+        }
+    }
+    if let Some(prefix) = open_prefix {
         if !out.ends_with('\n') {
             out.push('\n');
         }
+        out.push_str(&prefix);
         out.push_str("```");
     }
 }

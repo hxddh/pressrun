@@ -4,6 +4,52 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-11-27
+
+A precision and protocol release. No new dependencies, subcommands, config keys or MCP tools.
+
+### Fixed
+
+- **Short-name search false positives**
+  - Search terms that start or end with an ASCII letter or digit now only match at word boundaries.
+    `uv` no longer matches "Vesuvius", nor `go` "ago" / "Google", `zed` "Personalized", `bun`
+    "Ubuntu", `nix` "Unix" / "phoronix.com" or `arc` "research".
+  - Matches next to punctuation, paths or CJK text still count (`绕过Nix评估`, `bun.sh`,
+    `github.com/zed-industries/zed`), and pure CJK terms still match as substrings.
+  - The rule applies to `audit` / `hn_skeptic_audit` (including its title boost) and to radar
+    stories and papers. The SQL candidate pool grew to 400 rows, so real matches are not crowded
+    out by in-word hits.
+  - Because those false hits are gone, short names with no real local match now fall back to HN
+    Algolia instead of returning noise.
+- **Audit related papers** now match only paper titles and `github_repo`. A summary that merely
+  mentions a test system ("evaluated on Ubuntu") no longer attaches an unrelated paper. Radar still
+  searches summaries.
+- **`hn_recent_radar` timeouts and fetching**
+  - Over MCP, on-demand fetches use `mcp_hydration_timeout_ms`; `pressrun radar` keeps
+    `sync_timeout_ms`.
+  - Only the feeds a `kind` needs are fetched: `papers` skips Show HN; `show` skips papers and never
+    seeds `latest.md`; only `all` / `ratioed` seed `latest.md` when no digest exists yet.
+- **MCP protocol**
+  - Both tools now carry `annotations`: `readOnlyHint: true`, `destructiveHint: false`,
+    `idempotentHint: true`, and `openWorldHint` false under `--offline`, true otherwise.
+  - `initialize` returns the client's protocol version only if the server supports it; otherwise it
+    returns the newest supported version (`2025-11-25`).
+- **Truncation and layout**
+  - A comment header (`**[author](url)**`) left at the end with no body is now removed.
+  - Code fences inside `>` quotes or indented blocks are closed with the same prefix.
+  - Flattened Algolia comments never leave an unbalanced backtick.
+  - Over-budget audit reports end with a single `…`.
+- **Shutdown**: `SIGTERM` / `SIGINT` now also stop the request loops in `sync_day`, pending-comment
+  hydration and checkbox hydration.
+- **Prune**
+  - `prune_old_records` now merges FTS5 index segments (`optimize`).
+  - `pressrun prune` also deletes expired `archive/YYYY-MM-DD.md` files that hold no bookmarked
+    stories.
+- **Paths and docs**
+  - `absolutize_path` now folds `..` components.
+  - README install commands use `curl -fLO`, so an HTTP 404 fails instead of silently saving an
+    error page.
+
 ## [0.4.1] - 2026-11-27
 
 A convergence release: bug fixes and docs only. No new dependencies, subcommands or MCP tools.

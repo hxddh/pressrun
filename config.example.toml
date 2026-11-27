@@ -1,4 +1,4 @@
-# Optional configuration for `pressrun` (v0.4.1).
+# Optional configuration for `pressrun` (v0.4.2).
 # Default location: ~/.config/pressrun/config.toml (or pass `--config <path>`).
 # Every key is optional; omitted keys keep the defaults shown here. A leading `~/` is expanded.
 #
@@ -20,7 +20,7 @@ base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/0.4.1 (+https://zeli.app/docs)"
+user_agent = "pressrun/0.4.2 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36

@@ -17,10 +17,10 @@ A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v0.4.1
+VERSION=v0.4.2
 TARGET=aarch64-apple-darwin   # pick your platform
-curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
-curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
+curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xzf "pressrun-${VERSION}-${TARGET}.tar.gz"
 install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   # or /usr/local/bin
@@ -29,7 +29,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.1
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.2
 ```
 
 ## Quick start
@@ -84,7 +84,7 @@ Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefi
 | `audit <subject>` | Skeptic report for a library, service, domain, repo slug, URL or CVE | `--days` (180), `--offline` |
 | `radar` | Recent Show HN, ratioed threads and Daily Papers | `--topic`, `--kind all\|show\|papers\|ratioed`, `--days` (14), `--offline` |
 | `status` (`doctor`) | Daemon, store, workspace and log diagnostics | `--json` |
-| `prune` | Delete unbookmarked stories, papers and Algolia cache older than N days | `--keep-days` (90, minimum 7) |
+| `prune` | Delete unbookmarked stories, papers, Algolia cache and `archive/*.md` files older than N days | `--keep-days` (90, minimum 7) |
 | `mcp` | Run the MCP server over stdio | `--offline` |
 | `service print-plist` / `install-launchd` | Print or install the macOS LaunchAgent | `--label`, `--bin-path`, `--output`, `--interval-secs` |
 

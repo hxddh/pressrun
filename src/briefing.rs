@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::algolia::splice_rebuttal_line_under_first_comment;
 use crate::client::ZeliClient;
 use crate::config::{AppConfig, TriageRules};
+use crate::daemon::is_shutdown_requested;
 use crate::db::{HydrationState, PaperRecord, Store, StoryRecord};
 use crate::error::Result;
 
@@ -225,7 +226,8 @@ fn apply_checkbox_text_to_store(
     }
     for id in checked {
         store.set_user_checked(id, true)?;
-        if let Some(cli) = client {
+        // Checkbox state is always recorded; only the network hydration stops on shutdown.
+        if let Some(cli) = client.filter(|_| !is_shutdown_requested()) {
             if let Some(rec) = store.get_story(id)? {
                 let needs_hydration =
                     rec.comments_md.is_none() && rec.hydration_state != HydrationState::Sealed;
@@ -274,6 +276,9 @@ pub fn hydrate_pending_checked_stories(
     let pending_ids = store.list_pending_checked_story_ids(now_ts, 10)?;
     let mut newly_ready = 0usize;
     for id in pending_ids {
+        if is_shutdown_requested() {
+            break;
+        }
         if client
             .hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false)
             .is_ok()
@@ -413,6 +418,62 @@ pub fn reconcile_briefing_file(
     };
     atomic_write_if_changed(md_path, &rendered, guard)?;
     Ok(hydrated_count)
+}
+
+/// Deletes `archive/YYYY-MM-DD.md` files dated before the retention window (`keep_days`, minimum 7,
+/// matching [`Store::prune_old_records`]) unless the date still has bookmarked stories or the file
+/// references any bookmarked `#hn-{id}`. Other files are never touched. Returns the number deleted.
+pub fn prune_archive_files(
+    store: &Store,
+    archive_dir: &Path,
+    keep_days: u32,
+    today: NaiveDate,
+) -> Result<usize> {
+    let entries = match fs::read_dir(archive_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let cutoff = today - chrono::Duration::days(i64::from(keep_days.max(7)));
+    let bookmarked = store.bookmarked_story_ids()?;
+    let mut deleted = 0usize;
+
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(date) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        if date >= cutoff {
+            continue;
+        }
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let date_has_bookmark = store
+            .list_stories_for_date(&date_str)?
+            .iter()
+            .any(|s| s.bookmarked);
+        let file_has_bookmark = fs::read_to_string(&path)
+            .map(|md| {
+                let (checked, unchecked) = parse_checkbox_states(&md);
+                checked
+                    .iter()
+                    .chain(unchecked.iter())
+                    .any(|id| bookmarked.contains(id))
+            })
+            .unwrap_or(true);
+        if date_has_bookmark || file_has_bookmark {
+            continue;
+        }
+        fs::remove_file(&path)?;
+        deleted += 1;
+    }
+    Ok(deleted)
 }
 
 pub fn render_briefing_markdown(

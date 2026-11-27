@@ -136,6 +136,19 @@ impl ZeliClient {
         target_date: Option<&str>,
         force: bool,
     ) -> Result<String> {
+        self.sync_day_with_timeout(store, target_date, force, cfg.sync_timeout_ms)
+    }
+
+    /// [`Self::sync_day`] with an explicit per-request timeout (MCP passes the short
+    /// `mcp_hydration_timeout_ms` so a weak network never blocks the stdio loop for long).
+    /// Stops issuing further requests as soon as a `SIGTERM` / `SIGINT` is pending.
+    pub fn sync_day_with_timeout(
+        &self,
+        store: &Store,
+        target_date: Option<&str>,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<String> {
         let now_ts = Utc::now().timestamp();
         let today_utc = Utc::now().format("%Y-%m-%d").to_string();
 
@@ -158,9 +171,8 @@ impl ZeliClient {
                 if !force && store.is_immutable_digest_synced(date, lang)? {
                     continue;
                 }
-                if let FetchOutcome::Ok { body, .. } =
-                    self.fetch_path(&path, None, cfg.sync_timeout_ms)?
-                {
+                abort_if_shutdown()?;
+                if let FetchOutcome::Ok { body, .. } = self.fetch_path(&path, None, timeout_ms)? {
                     let parsed = parse_digest_md(&body)?;
                     store.ingest_digest_entries(date, lang, &parsed.entries, slot, now_ts)?;
                     store.mark_digest_synced(
@@ -202,7 +214,8 @@ impl ZeliClient {
                 }
             }
 
-            match self.fetch_path(path, prev_etag, cfg.sync_timeout_ms)? {
+            abort_if_shutdown()?;
+            match self.fetch_path(path, prev_etag, timeout_ms)? {
                 FetchOutcome::Ok { body, etag } => {
                     let parsed = parse_digest_md(&body)?;
                     let feed_date = parsed.date.unwrap_or_else(|| today_utc.clone());
@@ -260,17 +273,30 @@ impl ZeliClient {
     }
 
     pub fn sync_radar_feeds(&self, store: &Store, cfg: &AppConfig, force: bool) -> Result<()> {
+        self.sync_radar_feeds_with(store, force, RadarFeeds::ALL, cfg.sync_timeout_ms)
+    }
+
+    /// Refreshes only the requested radar feeds (each TTL-gated: Show HN 15 min, papers 1 h) using
+    /// `timeout_ms` per request.
+    pub fn sync_radar_feeds_with(
+        &self,
+        store: &Store,
+        force: bool,
+        feeds: RadarFeeds,
+        timeout_ms: u64,
+    ) -> Result<()> {
         let now_ts = Utc::now().timestamp();
         let today_utc = Utc::now().format("%Y-%m-%d").to_string();
 
         let show_path = "/api/hn-content?type=show&locale=zh";
-        if force || store.should_poll_endpoint(show_path, 900, now_ts)? {
+        if feeds.show && (force || store.should_poll_endpoint(show_path, 900, now_ts)?) {
+            abort_if_shutdown()?;
             let prev_etag = if force {
                 None
             } else {
                 store.get_endpoint_state(show_path)?.and_then(|(_, e, _)| e)
             };
-            match self.fetch_path(show_path, prev_etag.as_deref(), cfg.sync_timeout_ms)? {
+            match self.fetch_path(show_path, prev_etag.as_deref(), timeout_ms)? {
                 FetchOutcome::Ok { body, etag } => {
                     let items = parse_hn_content_json(&body)?;
                     store.ingest_hn_json_items(&today_utc, &items, now_ts)?;
@@ -284,7 +310,8 @@ impl ZeliClient {
         }
 
         let papers_path = "/api/daily-papers-content?locale=zh";
-        if force || store.should_poll_endpoint(papers_path, 3600, now_ts)? {
+        if feeds.papers && (force || store.should_poll_endpoint(papers_path, 3600, now_ts)?) {
+            abort_if_shutdown()?;
             let prev_etag = if force {
                 None
             } else {
@@ -292,7 +319,7 @@ impl ZeliClient {
                     .get_endpoint_state(papers_path)?
                     .and_then(|(_, e, _)| e)
             };
-            match self.fetch_path(papers_path, prev_etag.as_deref(), cfg.sync_timeout_ms)? {
+            match self.fetch_path(papers_path, prev_etag.as_deref(), timeout_ms)? {
                 FetchOutcome::Ok { body, etag } => {
                     let papers = parse_daily_papers_json(&body)?;
                     store.ingest_papers(&today_utc, &papers, now_ts)?;
@@ -356,6 +383,27 @@ impl ZeliClient {
             }
         }
     }
+}
+
+/// Which radar feeds [`ZeliClient::sync_radar_feeds_with`] should refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadarFeeds {
+    pub show: bool,
+    pub papers: bool,
+}
+
+impl RadarFeeds {
+    pub const ALL: Self = Self {
+        show: true,
+        papers: true,
+    };
+}
+
+fn abort_if_shutdown() -> Result<()> {
+    if is_shutdown_requested() {
+        return Err(PressrunError::Http("shutdown requested".into()));
+    }
+    Ok(())
 }
 
 /// Keeps the resolved edition date monotonic across the bilingual `latest.md` feeds:

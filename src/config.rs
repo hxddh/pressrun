@@ -8,7 +8,7 @@ use crate::error::{PressrunError, Result};
 pub const APP_NAME: &str = "pressrun";
 pub const DEFAULT_BASE_URL: &str = "https://zeli.app";
 pub const DEFAULT_ALGOLIA_URL: &str = "https://hn.algolia.com";
-pub const DEFAULT_USER_AGENT: &str = "pressrun/0.4.1 (+https://zeli.app/docs)";
+pub const DEFAULT_USER_AGENT: &str = "pressrun/0.4.2 (+https://zeli.app/docs)";
 pub const DEFAULT_LAUNCHD_LABEL: &str = "local.pressrun.daemon";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,7 +193,7 @@ impl AppConfig {
             && (ua.contains("Chrome/") || ua.contains("Firefox/") || ua.contains("Safari/"));
         if looks_like_spoofed_browser {
             return Err(PressrunError::Config(
-                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/0.4.1'".into(),
+                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/0.4.2'".into(),
             ));
         }
         Ok(())
@@ -226,14 +226,31 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 pub fn absolutize_path(path: &Path) -> PathBuf {
     let expanded = expand_tilde(path);
     if expanded.is_absolute() {
-        return expanded;
+        return normalize_lexically(&expanded);
     }
     match std::env::current_dir() {
-        Ok(cwd) => cwd
-            .join(expanded)
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect(),
+        Ok(cwd) => normalize_lexically(&cwd.join(expanded)),
         Err(_) => expanded,
     }
+}
+
+/// Folds `.` and `..` components without touching the filesystem (no symlink resolution), so
+/// `../data` becomes a clean absolute path in the launchd plist. `..` never climbs above the root.
+pub fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }

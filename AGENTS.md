@@ -49,8 +49,8 @@ closed port `127.0.0.1:9`. CLI behaviour is tested by spawning `env!("CARGO_BIN_
 
 - `hn_skeptic_audit { subject: string (required), days?: integer = 180, clamped to 1..=3650 }`
 - `hn_recent_radar { topic?: string, kind?: "all"|"show"|"papers"|"ratioed" = "all", days?: integer = 14, clamped to 1..=365 }`
-- Both return a single Markdown text block, never fabricate data on a zero match, end with source
-  attribution, and stay under about 6k characters. Logs go to stderr; stdout carries only JSON-RPC.
+- Both return one Markdown block, never fabricate data on a zero match, end with attribution and stay
+  under ~6k chars. Both are annotated read-only / idempotent; `openWorldHint` is false with `--offline`.
 
 ## Conventions
 

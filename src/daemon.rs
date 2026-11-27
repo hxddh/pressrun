@@ -21,6 +21,7 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 /// instead of being transparently restarted, so long upstream requests abort promptly on shutdown.
 pub fn install_shutdown_signal_handlers() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    TEST_SHUTDOWN.with(|f| f.set(false));
     #[cfg(unix)]
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -32,12 +33,23 @@ pub fn install_shutdown_signal_handlers() {
     }
 }
 
-pub fn is_shutdown_requested() -> bool {
-    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+thread_local! {
+    /// Simulated shutdown for tests, scoped to the calling thread so parallel tests never observe it.
+    static TEST_SHUTDOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub fn is_shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || TEST_SHUTDOWN.with(|f| f.get())
+}
+
+/// Simulates a pending `SIGTERM` on the current thread only (cleared by
+/// [`install_shutdown_signal_handlers`] or [`clear_shutdown_for_test`]).
 pub fn request_shutdown_for_test() {
-    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    TEST_SHUTDOWN.with(|f| f.set(true));
+}
+
+pub fn clear_shutdown_for_test() {
+    TEST_SHUTDOWN.with(|f| f.set(false));
 }
 
 /// Exclusive non-blocking OS file lock (`flock`) preventing duplicate `--watch` daemons from running concurrently.

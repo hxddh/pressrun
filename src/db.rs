@@ -867,6 +867,17 @@ impl Store {
         Ok(())
     }
 
+    /// IDs of every bookmarked story (used to keep `archive/*.md` files that still hold bookmarks).
+    pub fn bookmarked_story_ids(&self) -> Result<HashSet<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM stories WHERE bookmarked = 1")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<HashSet<i64>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn list_bookmarked_stories(&self) -> Result<Vec<StoryRecord>> {
         let sql = format!(
             "SELECT {STORY_SELECT_COLS} FROM stories WHERE bookmarked = 1 ORDER BY first_seen_date DESC, score DESC, id DESC"
@@ -931,13 +942,14 @@ impl Store {
         .format("%Y-%m-%d")
         .to_string();
 
+        let all_query_tokens = tokens.clone();
         let (trigram_tokens, short_tokens): (Vec<String>, Vec<String>) =
             tokens.into_iter().partition(|t| t.chars().count() >= 3);
 
         let mut candidates: Vec<(StoryRecord, f64)> = Vec::new();
 
         // Short (< 3 char) tokens cannot use the trigram index, so they are pushed down as
-        // `LIKE ... ESCAPE '\'` predicates BEFORE `LIMIT 120`; otherwise long multi-month windows
+        // `LIKE ... ESCAPE '\'` predicates BEFORE the SQL `LIMIT`; otherwise long multi-month windows
         // could fill the candidate set with rows that the short tokens later reject.
         let short_like_patterns: Vec<String> = short_tokens
             .iter()
@@ -955,7 +967,9 @@ impl Store {
                 like_all_clause(&story_haystack_sql("s."), 3, short_like_patterns.len());
 
             // ORDER BY `s.first_seen_date DESC, raw_bm25 ASC, s.comments_count DESC` guarantees recent
-            // high-signal matches are never starved out by 6-month-old low-rowid rows before `LIMIT 120`!
+            // high-signal matches are never starved out by 6-month-old low-rowid rows. The pool is wider
+            // than the final result because SQL matching is substring-only: ASCII word-boundary checks in
+            // Rust then drop in-word hits (`zed` in "Personalized") that would otherwise crowd it out.
             let sql = format!(
                 "SELECT s.id, s.first_seen_date, s.edition_slot, s.edition_rank, s.pinned_bucket, s.author, s.story_type,
                         s.orig_url, s.orig_domain, s.score, s.comments_count, s.title_en, s.title_zh,
@@ -967,7 +981,7 @@ impl Store {
                  JOIN stories s ON s.id = stories_fts.rowid
                  WHERE stories_fts MATCH ?1 AND s.first_seen_date >= ?2 AND s.edition_slot >= 0{short_clause}
                  ORDER BY s.first_seen_date DESC, raw_bm25 ASC, s.comments_count DESC
-                 LIMIT 120"
+                 LIMIT {SKEPTIC_CANDIDATE_POOL}"
             );
             let mut bind: Vec<String> = vec![fts_expr, cutoff_date];
             bind.extend(short_like_patterns);
@@ -981,7 +995,7 @@ impl Store {
 
             for item in rows {
                 let (story, rel) = item?;
-                if matches_all_short_tokens(&story, &short_tokens) {
+                if matches_all_tokens(&story, &all_query_tokens) {
                     candidates.push((story, rel));
                 }
             }
@@ -993,7 +1007,7 @@ impl Store {
                  FROM stories
                  WHERE first_seen_date >= ?1 AND edition_slot >= 0{short_clause}
                  ORDER BY first_seen_date DESC, comments_count DESC, score DESC
-                 LIMIT 120"
+                 LIMIT {SKEPTIC_CANDIDATE_POOL}"
             );
             let mut bind: Vec<String> = vec![cutoff_date];
             bind.extend(short_like_patterns);
@@ -1001,7 +1015,7 @@ impl Store {
             let rows = stmt.query_map(params_from_iter(bind.iter()), row_to_story)?;
             for item in rows {
                 let story = item?;
-                if matches_all_short_tokens(&story, &short_tokens) {
+                if matches_all_tokens(&story, &all_query_tokens) {
                     candidates.push((story, 1.0));
                 }
             }
@@ -1019,11 +1033,11 @@ impl Store {
                     story.orig_domain.as_deref().unwrap_or("")
                 )
                 .to_lowercase();
-                let title_domain_boost = if title_hay.contains(&q_lower)
+                let title_domain_boost = if contains_token_bounded(&title_hay, &q_lower)
                     || (!all_tokens.is_empty()
                         && all_tokens
                             .iter()
-                            .all(|t| title_hay.contains(&t.to_lowercase())))
+                            .all(|t| contains_token_bounded(&title_hay, &t.to_lowercase())))
                 {
                     2.2
                 } else {
@@ -1087,7 +1101,7 @@ impl Store {
              FROM stories
              WHERE {where_sql}
              ORDER BY first_seen_date DESC, score DESC
-             LIMIT 300"
+             LIMIT {SKEPTIC_CANDIDATE_POOL}"
         );
         let mut bind: Vec<String> = vec![cutoff_date];
         bind.extend(
@@ -1101,29 +1115,56 @@ impl Store {
             .query_map(params_from_iter(bind.iter()), row_to_story)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // Unicode-aware re-check (SQLite `LOWER()` only folds ASCII).
+        // Unicode-aware re-check with ASCII word boundaries (SQLite `LIKE` is substring-only).
         let mut filtered: Vec<StoryRecord> = rows
             .into_iter()
-            .filter(|s| matches_all_short_tokens(s, &tokens))
+            .filter(|s| matches_all_tokens(s, &tokens))
             .collect();
         filtered.truncate(limit);
         Ok(filtered)
     }
 
+    /// Radar paper search: matches titles, summaries and `github_repo` (word-boundary aware).
     pub fn search_radar_papers(
         &self,
         topic: Option<&str>,
         lookback_days: u32,
         limit: usize,
     ) -> Result<Vec<PaperRecord>> {
+        self.search_papers(topic, lookback_days, limit, true)
+    }
+
+    /// Papers cross-referenced by `audit`: only titles (en / zh) and `github_repo` are matched, so a
+    /// summary that merely mentions a test system ("evaluated on Ubuntu") never attaches a paper.
+    pub fn search_related_papers(
+        &self,
+        subject: &str,
+        lookback_days: u32,
+        limit: usize,
+    ) -> Result<Vec<PaperRecord>> {
+        self.search_papers(Some(subject), lookback_days, limit, false)
+    }
+
+    fn search_papers(
+        &self,
+        topic: Option<&str>,
+        lookback_days: u32,
+        limit: usize,
+        include_summary: bool,
+    ) -> Result<Vec<PaperRecord>> {
         let cutoff_date = (Utc::now().date_naive()
             - chrono::Duration::days(i64::from(lookback_days)))
         .format("%Y-%m-%d")
         .to_string();
         let tokens = topic.map(split_search_tokens).unwrap_or_default();
-        let haystack = "LOWER(COALESCE(title_en,'') || ' ' || COALESCE(title_zh,'') || ' ' || \
-                        COALESCE(summary_en,'') || ' ' || COALESCE(summary_zh,'') || ' ' || \
-                        COALESCE(github_repo,''))";
+        let haystack = if include_summary {
+            "LOWER(COALESCE(title_en,'') || ' ' || COALESCE(title_zh,'') || ' ' || \
+             COALESCE(summary_en,'') || ' ' || COALESCE(summary_zh,'') || ' ' || \
+             COALESCE(github_repo,''))"
+        } else {
+            "LOWER(COALESCE(title_en,'') || ' ' || COALESCE(title_zh,'') || ' ' || \
+             COALESCE(github_repo,''))"
+        };
         let topic_clause = like_all_clause(haystack, 2, tokens.len());
         let sql = format!(
             "SELECT paper_id, published_date, title_en, title_zh, summary_en, summary_zh,
@@ -1131,7 +1172,7 @@ impl Store {
              FROM papers
              WHERE published_date >= ?1{topic_clause}
              ORDER BY author_participating DESC, (github_repo IS NOT NULL) DESC, upvotes DESC
-             LIMIT 200"
+             LIMIT {SKEPTIC_CANDIDATE_POOL}"
         );
         let mut bind: Vec<String> = vec![cutoff_date];
         bind.extend(
@@ -1150,16 +1191,26 @@ impl Store {
                 if tokens.is_empty() {
                     return true;
                 }
+                let (sum_en, sum_zh) = if include_summary {
+                    (
+                        p.summary_en.as_deref().unwrap_or(""),
+                        p.summary_zh.as_deref().unwrap_or(""),
+                    )
+                } else {
+                    ("", "")
+                };
                 let hay = format!(
                     "{} {} {} {} {}",
                     p.title_en,
                     p.title_zh.as_deref().unwrap_or(""),
-                    p.summary_en.as_deref().unwrap_or(""),
-                    p.summary_zh.as_deref().unwrap_or(""),
+                    sum_en,
+                    sum_zh,
                     p.github_repo.as_deref().unwrap_or("")
                 )
                 .to_lowercase();
-                tokens.iter().all(|t| hay.contains(&t.to_lowercase()))
+                tokens
+                    .iter()
+                    .all(|t| contains_token_bounded(&hay, &t.to_lowercase()))
             })
             .collect();
         out.truncate(limit);
@@ -1270,9 +1321,11 @@ impl Store {
         )?;
         tx.commit()?;
 
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        let _ = self.conn.execute_batch(
+            "INSERT INTO stories_fts(stories_fts) VALUES('optimize');
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA optimize;",
+        );
 
         Ok(PruneStats {
             stories_deleted,
@@ -1410,7 +1463,10 @@ pub fn escape_sql_like(raw: &str) -> String {
     out
 }
 
-fn matches_all_short_tokens(story: &StoryRecord, tokens: &[String]) -> bool {
+/// Candidate rows fetched from SQL before Rust-side word-boundary filtering and ranking.
+const SKEPTIC_CANDIDATE_POOL: usize = 400;
+
+fn matches_all_tokens(story: &StoryRecord, tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return true;
     }
@@ -1425,7 +1481,46 @@ fn matches_all_short_tokens(story: &StoryRecord, tokens: &[String]) -> bool {
         story.comments_md.as_deref().unwrap_or("")
     )
     .to_lowercase();
-    tokens.iter().all(|t| haystack.contains(&t.to_lowercase()))
+    tokens
+        .iter()
+        .all(|t| contains_token_bounded(&haystack, &t.to_lowercase()))
+}
+
+/// Word-boundary aware containment for search tokens (both arguments already lower-cased).
+///
+/// When a token starts (ends) with an ASCII letter or digit, the character right before (after) the
+/// match must NOT be ASCII alphanumeric. This rejects in-word hits such as `uv` in "Vesuvius",
+/// `go` in "ago", `bun` in "Ubuntu" or `nix` in "Unix", while keeping `Nix` in "绕过Nix评估",
+/// `bun` in "bun.sh" and `zed` in "github.com/zed-industries/zed". Pure CJK tokens keep plain
+/// substring matching.
+pub fn contains_token_bounded(haystack: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    let check_start = token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let check_end = token
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    if !check_start && !check_end {
+        return haystack.contains(token);
+    }
+    haystack.match_indices(token).any(|(idx, m)| {
+        let before_ok = !check_start
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after_ok = !check_end
+            || !haystack[idx + m.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        before_ok && after_ok
+    })
 }
 
 pub fn is_story_mature(

@@ -13,9 +13,9 @@ use serde_json::json;
 use pressrun::briefing::{
     atomic_write_if_changed, ensure_buckets_pinned, force_redraw_briefing_file,
     hydrate_pending_checked_stories, ingest_briefing_checkboxes_only, is_saved_ledger_path,
-    load_morning_carryover, parse_briefing_header_date, previous_date_str, reconcile_briefing_file,
-    reconcile_saved_bookmarks_at, reconcile_saved_bookmarks_file, render_briefing_full,
-    render_briefing_markdown, SelfWriteGuard,
+    load_morning_carryover, parse_briefing_header_date, previous_date_str, prune_archive_files,
+    reconcile_briefing_file, reconcile_saved_bookmarks_at, reconcile_saved_bookmarks_file,
+    render_briefing_full, render_briefing_markdown, SelfWriteGuard,
 };
 use pressrun::client::ZeliClient;
 use pressrun::config::{absolutize_path, expand_tilde, AppConfig, APP_NAME, DEFAULT_LAUNCHD_LABEL};
@@ -386,6 +386,7 @@ fn run() -> Result<()> {
                 topic.as_deref(),
                 &kind,
                 days,
+                cfg.sync_timeout_ms,
             )?;
             println!("{report}");
         }
@@ -394,13 +395,20 @@ fn run() -> Result<()> {
         }
         Commands::Prune { keep_days } => {
             let stats = store.prune_old_records(keep_days, Utc::now().timestamp())?;
+            let archive_files_deleted = prune_archive_files(
+                &store,
+                &cfg.briefings_dir.join("archive"),
+                keep_days,
+                Utc::now().date_naive(),
+            )?;
             println!(
-                "[{APP_NAME} prune] kept last {} days (plus all bookmarked items): deleted {} stories, {} digest flags, {} papers, {} stale Algolia cache entries",
+                "[{APP_NAME} prune] kept last {} days (plus all bookmarked items): deleted {} stories, {} digest flags, {} papers, {} stale Algolia cache entries, {} archive/*.md files",
                 keep_days.max(7),
                 stats.stories_deleted,
                 stats.digests_deleted,
                 stats.papers_deleted,
-                stats.algolia_cache_deleted
+                stats.algolia_cache_deleted,
+                archive_files_deleted
             );
         }
         Commands::Mcp { offline } => {

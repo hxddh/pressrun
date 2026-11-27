@@ -17,10 +17,10 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-VERSION=v0.4.1
+VERSION=v0.4.2
 TARGET=aarch64-apple-darwin   # 按你的平台选择
-curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
-curl -LO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
+curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xzf "pressrun-${VERSION}-${TARGET}.tar.gz"
 install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   # 或 /usr/local/bin
@@ -29,7 +29,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.1
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.2
 ```
 
 ## 快速上手
@@ -84,7 +84,7 @@ launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
 | `audit <subject>` | 审视某个库、服务、域名、仓库 slug、URL 或 CVE 的社区踩坑 | `--days`（180）、`--offline` |
 | `radar` | 近期 Show HN、高争议讨论与每日论文 | `--topic`、`--kind all\|show\|papers\|ratioed`、`--days`（14）、`--offline` |
 | `status`（`doctor`） | 守护进程、数据库、工作区与日志诊断 | `--json` |
-| `prune` | 删除 N 天前未收藏的帖子、论文与 Algolia 缓存 | `--keep-days`（90，最少 7） |
+| `prune` | 删除 N 天前未收藏的帖子、论文、Algolia 缓存与 `archive/*.md` 文件 | `--keep-days`（90，最少 7） |
 | `mcp` | 以 stdio 方式运行 MCP Server | `--offline` |
 | `service print-plist` / `install-launchd` | 打印或安装 macOS LaunchAgent | `--label`、`--bin-path`、`--output`、`--interval-secs` |
 

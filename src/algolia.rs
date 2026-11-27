@@ -131,18 +131,29 @@ pub fn first_comment_id_in_markdown(comments_md: &str) -> Option<i64> {
     None
 }
 
+/// Flattens comment text onto one Markdown line and truncates it to `max_chars` without leaving an
+/// unbalanced inline-code backtick (multi-line ```` ``` ```` fences collapse to single backticks).
+pub fn compact_inline_markdown(text: &str, max_chars: usize) -> String {
+    let flat = text
+        .replace("```", "`")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = flat.chars();
+    let mut head: String = chars.by_ref().take(max_chars).collect();
+    let truncated = chars.next().is_some();
+    if head.matches('`').count() % 2 == 1 {
+        head.push('`');
+    }
+    if truncated {
+        head.push('…');
+    }
+    head
+}
+
 pub fn format_rebuttal_markdown_line(r: &RebuttalReply) -> String {
     let reb_url = format!("https://news.ycombinator.com/item?id={}", r.comment_id);
-    let compact_body: String = {
-        let flat = r.body.replace('\n', " ");
-        let mut chars = flat.chars();
-        let head: String = chars.by_ref().take(280).collect();
-        if chars.next().is_some() {
-            format!("{head}…")
-        } else {
-            head
-        }
-    };
+    let compact_body = compact_inline_markdown(&r.body, 280);
     format!(
         "> ↳ **[二楼回应/补充 · {}]({reb_url})**：{}",
         r.author, compact_body

@@ -48,7 +48,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/0.4.1 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/0.4.2 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -2015,7 +2015,7 @@ fn entry(id: i64, rank: u32, title: &str, summary: &str) -> DigestEntry {
     }
 }
 
-/// Serves a fixed route table until idle for 3 seconds; unknown routes answer `404`.
+/// Serves a route table (matched by URL prefix) until idle for 3 seconds; unknown routes answer `404`.
 fn spawn_route_server(routes: Vec<(String, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
@@ -2024,7 +2024,10 @@ fn spawn_route_server(routes: Vec<(String, String)>) -> (String, thread::JoinHan
         while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(3)) {
             let url = req.url().to_string();
             seen.push(url.clone());
-            match routes.iter().find(|(path, _)| *path == url) {
+            match routes
+                .iter()
+                .find(|(path, _)| url.starts_with(path.as_str()))
+            {
                 Some((_, body)) => {
                     let _ = req.respond(Response::from_string(body.clone()));
                 }
@@ -2481,13 +2484,21 @@ fn v041_radar_cold_start_fetches_feeds_and_seeds_latest_on_demand() {
 
     // Offline: nothing cached yet.
     let offline =
-        pressrun::mcp::build_recent_radar_report(&store, None, &cfg, None, "all", 3650).unwrap();
+        pressrun::mcp::build_recent_radar_report(&store, None, &cfg, None, "all", 3650, 5_000)
+            .unwrap();
     assert!(offline.contains("未找到"), "{offline}");
 
     let client = ZeliClient::new(&cfg).unwrap();
-    let online =
-        pressrun::mcp::build_recent_radar_report(&store, Some(&client), &cfg, None, "all", 3650)
-            .unwrap();
+    let online = pressrun::mcp::build_recent_radar_report(
+        &store,
+        Some(&client),
+        &cfg,
+        None,
+        "all",
+        3650,
+        5_000,
+    )
+    .unwrap();
     assert!(online.contains("Hacker News 高信号项目与讨论"), "{online}");
     assert!(online.contains("HuggingFace 每日 AI 论文"), "{online}");
     assert!(store.latest_digest_story_date().unwrap().is_some());
@@ -2724,4 +2735,513 @@ fn v041_cli_reconcile_saved_ledger_and_backfill_cache_skip_preserves_archive_che
         !seen.iter().any(|u| u.contains(&format!("/digest/{d1}.md"))),
         "Sealed dates must not hit the network: {seen:?}"
     );
+}
+
+// ============================================================================
+// v0.4.2 Precision & Protocol Suite
+// ============================================================================
+
+fn story_entry(id: i64, title: &str, domain: Option<&str>, summary: &str) -> DigestEntry {
+    DigestEntry {
+        orig_url: domain.map(|d| format!("https://{d}/post")),
+        orig_domain: domain.map(ToString::to_string),
+        ..entry(id, 1, title, summary)
+    }
+}
+
+#[test]
+fn v042_ascii_word_boundaries_reject_in_word_hits_and_unblock_algolia() {
+    use pressrun::db::contains_token_bounded;
+    assert!(!contains_token_bounded("vesuvius eruption", "uv"));
+    assert!(!contains_token_bounded("ten years ago at google", "go"));
+    assert!(contains_token_bounded("绕过nix评估", "nix"));
+    assert!(contains_token_bounded("try bun.sh today", "bun"));
+    assert!(contains_token_bounded(
+        "github.com/zed-industries/zed",
+        "zed"
+    ));
+    assert!(contains_token_bounded("踩坑复盘", "踩坑"));
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let d = days_ago(3);
+    let now_ts = Utc::now().timestamp();
+    let noise = [
+        story_entry(980_001, "Vesuvius eruption simulation", None, "Volcano."),
+        story_entry(980_002, "I left Google ten years ago", None, "Career."),
+        story_entry(
+            980_003,
+            "Personalized feeds considered harmful",
+            None,
+            "Feeds.",
+        ),
+        story_entry(980_004, "Ubuntu 26.04 released", None, "Distro."),
+        story_entry(
+            980_005,
+            "Unix history",
+            Some("phoronix.com"),
+            "Kernel news.",
+        ),
+        story_entry(980_006, "New research on memory", None, "Papers."),
+    ];
+    for (i, e) in noise.iter().enumerate() {
+        store
+            .ingest_digest_entries(
+                &d,
+                "en",
+                &[DigestEntry {
+                    rank: i as u32 + 1,
+                    ..e.clone()
+                }],
+                1,
+                now_ts,
+            )
+            .unwrap();
+    }
+    for q in ["uv", "go", "zed", "bun", "nix", "arc"] {
+        let hits = store.search_skeptic(q, 30, 5).unwrap();
+        assert!(
+            hits.is_empty(),
+            "{q} must not match in-word substrings: {:?}",
+            hits.iter().map(|h| h.story.id).collect::<Vec<_>>()
+        );
+        assert!(
+            store
+                .search_radar_stories(Some(q), false, false, 30, 5)
+                .unwrap()
+                .is_empty(),
+            "radar {q}"
+        );
+    }
+
+    // True positives at punctuation / CJK / path boundaries.
+    store
+        .ingest_digest_entries(
+            &d,
+            "zh",
+            &[
+                story_entry(981_001, "如何绕过Nix评估缓存", None, "构建。"),
+                story_entry(981_002, "Bun.sh 1.3 benchmarks", None, "Runtime."),
+                DigestEntry {
+                    rank: 3,
+                    ..story_entry(
+                        981_003,
+                        "A fast editor",
+                        Some("github.com/zed-industries/zed"),
+                        "Editor.",
+                    )
+                },
+            ],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    assert_eq!(
+        store.search_skeptic("nix", 30, 5).unwrap()[0].story.id,
+        981_001
+    );
+    assert_eq!(
+        store.search_skeptic("bun", 30, 5).unwrap()[0].story.id,
+        981_002
+    );
+    assert_eq!(
+        store.search_skeptic("zed", 30, 5).unwrap()[0].story.id,
+        981_003
+    );
+
+    // Candidate pool: 150 newer in-word "zed" FTS hits must not crowd out an older real match.
+    let fillers: Vec<DigestEntry> = (0..150)
+        .map(|i| {
+            entry(
+                982_000 + i,
+                (i + 1) as u32,
+                &format!("Personalized ranking note {i}"),
+                "x",
+            )
+        })
+        .collect();
+    store
+        .ingest_digest_entries(&days_ago(1), "en", &fillers, 2, now_ts)
+        .unwrap();
+    let zed = store.search_skeptic("zed", 30, 5).unwrap();
+    assert_eq!(zed.len(), 1);
+    assert_eq!(zed[0].story.id, 981_003);
+
+    // With in-word hits gone, `audit uv` reaches the Algolia fallback instead of returning noise.
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            "/api/v1/search?query=uv&tags=story".into(),
+            json!({"hits": [{"objectID": "49100001", "title": "uv: Python packaging in Rust", "url": "https://github.com/astral-sh/uv", "points": 900, "num_comments": 400, "created_at": "2026-11-20T10:00:00Z"}]}).to_string(),
+        ),
+        (
+            "/api/v1/items/49100001".into(),
+            json!({"id": 49100001, "children": [{"id": 49100002, "author": "pyuser", "text": "<p>Lockfile resolution is fast but `uv pip` differs from pip.</p>", "children": []}]}).to_string(),
+        ),
+    ]);
+    let mut cfg_alg = test_config(&tmp, &addr);
+    cfg_alg.algolia_fallback = true;
+    let client = ZeliClient::new(&cfg_alg).unwrap();
+    let report = build_skeptic_audit_report(&store, Some(&client), &cfg_alg, "uv", 30).unwrap();
+    assert!(report.contains("HN 长尾社区审视报告"), "{report}");
+    assert!(report.contains("uv: Python packaging in Rust"), "{report}");
+    assert!(!report.contains("Vesuvius"), "{report}");
+    drop(client);
+    handle.join().unwrap();
+}
+
+#[test]
+fn v042_audit_related_papers_match_title_and_repo_only() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let papers = parse_daily_papers_json(
+        &json!([
+            {"paper": {"id": "2611.00001", "upvotes": 50}, "title": "Scaling sparse attention", "summary": "All experiments were evaluated on Ubuntu 22.04 servers.", "publishedAt": format!("{}T00:00:00.000Z", days_ago(2))},
+            {"paper": {"id": "2611.00002", "upvotes": 10, "githubRepo": "https://github.com/acme/ubuntu-bench"}, "title": "A distro benchmark", "publishedAt": format!("{}T00:00:00.000Z", days_ago(2))}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    store
+        .ingest_papers(&days_ago(2), &papers, Utc::now().timestamp())
+        .unwrap();
+
+    let related = store.search_related_papers("ubuntu", 30, 5).unwrap();
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].paper_id, "2611.00002");
+    let radar = store.search_radar_papers(Some("ubuntu"), 30, 5).unwrap();
+    assert_eq!(radar.len(), 2, "radar keeps summary matching");
+
+    let report = build_skeptic_audit_report(&store, None, &cfg, "ubuntu", 30).unwrap();
+    assert!(!report.contains("2611.00001"), "{report}");
+}
+
+#[test]
+fn v042_mcp_radar_fetches_only_needed_feeds_with_fast_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            "/api/hn-content?type=show&locale=zh".into(),
+            fixture_str("hn_show_zh.json"),
+        ),
+        (
+            "/api/daily-papers-content?locale=zh".into(),
+            fixture_str("daily_papers_zh.json"),
+        ),
+    ]);
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let call = |kind: &str| {
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"hn_recent_radar\",\"arguments\":{{\"kind\":\"{kind}\",\"days\":365}}}}}}\n"
+        );
+        let mut out = Vec::new();
+        serve_mcp_stdio(Cursor::new(input), &mut out, &store, Some(&client), &cfg).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(call("papers").contains("\"isError\":false"));
+    assert!(call("show").contains("\"isError\":false"));
+    drop(client);
+    let seen = handle.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            "/api/daily-papers-content?locale=zh".to_string(),
+            "/api/hn-content?type=show&locale=zh".to_string()
+        ],
+        "papers must not fetch Show HN; show must not fetch papers or seed latest.md"
+    );
+
+    // A slow upstream is bounded by `mcp_hydration_timeout_ms`, not `sync_timeout_ms`.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let slow_addr = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let slow = thread::spawn(move || {
+        while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(6)) {
+            thread::sleep(Duration::from_secs(4));
+            let _ = req.respond(Response::from_string("[]"));
+        }
+    });
+    let tmp2 = TempDir::new().unwrap();
+    let mut slow_cfg = test_config(&tmp2, &slow_addr);
+    slow_cfg.mcp_hydration_timeout_ms = 300;
+    slow_cfg.sync_timeout_ms = 20_000;
+    let slow_store = Store::open(&slow_cfg.db_path()).unwrap();
+    let slow_client = ZeliClient::new(&slow_cfg).unwrap();
+    let started = Instant::now();
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hn_recent_radar\",\"arguments\":{\"kind\":\"show\"}}}\n";
+    let mut out = Vec::new();
+    serve_mcp_stdio(
+        Cursor::new(input),
+        &mut out,
+        &slow_store,
+        Some(&slow_client),
+        &slow_cfg,
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(String::from_utf8(out)
+        .unwrap()
+        .contains("\"isError\":false"));
+    drop(slow_client);
+    slow.join().unwrap();
+}
+
+#[test]
+fn v042_mcp_tool_annotations_and_protocol_negotiation() {
+    use pressrun::mcp::negotiate_protocol_version;
+    assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+    assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+    assert_eq!(negotiate_protocol_version(Some("1999-01-01")), "2025-11-25");
+    assert_eq!(negotiate_protocol_version(None), "2025-11-25");
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-12-31\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+    let run = |client: Option<&ZeliClient>| {
+        let mut out = Vec::new();
+        serve_mcp_stdio(Cursor::new(input), &mut out, &store, client, &cfg).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let offline = run(None);
+    assert_eq!(offline[0]["result"]["protocolVersion"], "2025-11-25");
+    let tools = offline[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    for t in tools {
+        let a = &t["annotations"];
+        assert_eq!(a["readOnlyHint"], true);
+        assert_eq!(a["destructiveHint"], false);
+        assert_eq!(a["idempotentHint"], true);
+        assert_eq!(a["openWorldHint"], false);
+    }
+    let client = ZeliClient::new(&cfg).unwrap();
+    let online = run(Some(&client));
+    assert_eq!(
+        online[1]["result"]["tools"][0]["annotations"]["openWorldHint"],
+        true
+    );
+}
+
+#[test]
+fn v042_truncation_orphan_headers_quoted_fences_inline_backticks_single_ellipsis() {
+    use pressrun::mcp::truncate_markdown_safe;
+
+    // Orphan `**[author](url)**` header left at the end of a snapped cut is dropped.
+    let mut md = String::new();
+    for i in 0..6 {
+        md.push_str(&format!("**[user{i}](https://news.ycombinator.com/item?id={i})**\n> comment body number {i} with enough words to matter\n\n"));
+    }
+    let header_end =
+        md.find("**[user3]").unwrap() + "**[user3](https://news.ycombinator.com/item?id=3)**".len();
+    let cut = truncate_markdown_safe(&md, md[..header_end + 3].chars().count());
+    assert!(!cut.contains("user3"), "{cut}");
+    assert!(cut.contains("comment body number 2"), "{cut}");
+
+    // Quoted / indented fences are closed with the same prefix.
+    let mut quoted = String::from("  **[dev](https://news.ycombinator.com/item?id=9)**\n  > ```\n");
+    for i in 0..30 {
+        quoted.push_str(&format!("  > let v{i} = {i};\n"));
+    }
+    quoted.push_str("  > ```\n  after\n");
+    let qcut = truncate_markdown_safe(&quoted, 220);
+    let fence_lines: Vec<&str> = qcut
+        .lines()
+        .filter(|l| l.trim_start_matches([' ', '>']).starts_with("```"))
+        .collect();
+    assert_eq!(fence_lines.len(), 2, "{qcut}");
+    assert_eq!(fence_lines[1], "  > ```", "{qcut}");
+
+    // Flattened Algolia comments never leave an unbalanced backtick.
+    let flat = pressrun::algolia::compact_inline_markdown(
+        "Use `cargo build --release` then\n```\nfn main() {}\n```\nand more text here",
+        18,
+    );
+    assert_eq!(flat.matches('`').count() % 2, 0, "{flat}");
+    assert!(flat.ends_with('…'));
+
+    // Over-budget skeptic reports carry exactly one ellipsis before the budget notice.
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let long_summary = "延迟抖动与生产事故复盘。".repeat(200);
+    for i in 0..3 {
+        store
+            .ingest_digest_entries(
+                &days_ago(1),
+                "zh",
+                &[DigestEntry {
+                    rank: i + 1,
+                    ..story_entry(
+                        990_000 + i64::from(i),
+                        &format!("Kafka 踩坑 {i}"),
+                        None,
+                        &long_summary,
+                    )
+                }],
+                1,
+                Utc::now().timestamp(),
+            )
+            .unwrap();
+        let detail_md = format!(
+            "# Kafka 踩坑 {i}\n\n> Hacker News story {} · language: zh · submitted 2026-11-01\n\n## Summary\n\n{}\n\n## Key quote\n\n> {}\n\n## HN discussion\n\n### [u{i}](https://news.ycombinator.com/item?id={})\n\n> {}\n",
+            990_000 + i,
+            "生产环境延迟抖动的完整复盘。".repeat(60),
+            "关键引用内容。".repeat(60),
+            991_000 + i,
+            "非常长的评论内容。".repeat(400)
+        );
+        let parsed = parse_story_md(&detail_md).unwrap();
+        store
+            .apply_story_detail(&parsed, None, 36, Utc::now().timestamp())
+            .unwrap();
+    }
+    let report = build_skeptic_audit_report(&store, None, &cfg, "kafka", 30).unwrap();
+    assert!(report.contains("…（已按上下文预算截断）"), "{report}");
+    assert!(
+        !report.contains("…\n\n…（已按上下文预算截断）"),
+        "double ellipsis: {report}"
+    );
+    assert!(!report.contains("……（"), "{report}");
+}
+
+#[test]
+fn v042_shutdown_stops_serial_request_loops_on_this_thread() {
+    let tmp = TempDir::new().unwrap();
+    let (addr, handle) = spawn_route_server(Vec::new());
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let now_ts = Utc::now().timestamp();
+    store
+        .ingest_digest_entries(
+            &days_ago(1),
+            "zh",
+            &[entry(995_001, 1, "待补齐评论", "x")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    store.set_user_checked(995_001, true).unwrap();
+
+    pressrun::daemon::request_shutdown_for_test();
+    let err = client
+        .sync_day(&store, &cfg, None, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shutdown requested"), "{err}");
+    assert!(client
+        .sync_day(&store, &cfg, Some(&days_ago(5)), true)
+        .is_err());
+    assert_eq!(
+        pressrun::briefing::hydrate_pending_checked_stories(&store, &client, &cfg).unwrap(),
+        0
+    );
+    pressrun::daemon::clear_shutdown_for_test();
+
+    drop(client);
+    let seen = handle.join().unwrap();
+    assert!(
+        seen.is_empty(),
+        "no request may be issued after shutdown: {seen:?}"
+    );
+}
+
+#[test]
+fn v042_prune_optimizes_fts_and_removes_expired_archive_files() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let mut store = Store::open(&cfg.db_path()).unwrap();
+    let now_ts = Utc::now().timestamp();
+    let old_plain = days_ago(200);
+    let old_saved = days_ago(150);
+    let recent = days_ago(2);
+    store
+        .ingest_digest_entries(
+            &old_plain,
+            "en",
+            &[entry(996_001, 1, "Old plain kafka", "x")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    store
+        .ingest_digest_entries(
+            &old_saved,
+            "en",
+            &[entry(996_002, 1, "Old saved kafka", "x")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    store
+        .ingest_digest_entries(
+            &recent,
+            "en",
+            &[entry(996_003, 1, "Recent kafka", "x")],
+            1,
+            now_ts,
+        )
+        .unwrap();
+    store.set_bookmarked(996_002, true).unwrap();
+
+    let archive = cfg.briefings_dir.join("archive");
+    fs::create_dir_all(&archive).unwrap();
+    for (d, id) in [
+        (&old_plain, 996_001),
+        (&old_saved, 996_002),
+        (&recent, 996_003),
+    ] {
+        fs::write(
+            archive.join(format!("{d}.md")),
+            format!("# Pressrun 活字晨报 · Hacker News ({d})\n\n- [ ] 展开社区高赞长评 #hn-{id}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(archive.join("notes.md"), "keep me").unwrap();
+
+    store.prune_old_records(90, now_ts).unwrap();
+    let removed =
+        pressrun::briefing::prune_archive_files(&store, &archive, 90, Utc::now().date_naive())
+            .unwrap();
+    assert_eq!(removed, 1);
+    assert!(!archive.join(format!("{old_plain}.md")).exists());
+    assert!(archive.join(format!("{old_saved}.md")).exists());
+    assert!(archive.join(format!("{recent}.md")).exists());
+    assert!(archive.join("notes.md").exists());
+
+    // FTS index still answers after the `optimize` merge.
+    let hits = store.search_skeptic("kafka", 365, 5).unwrap();
+    assert_eq!(hits.len(), 2);
+}
+
+#[test]
+fn v042_absolutize_folds_parent_dir_components() {
+    use pressrun::config::{absolutize_path, normalize_lexically};
+    use std::path::Path;
+    assert_eq!(
+        normalize_lexically(Path::new("/a/b/../c/./d")),
+        PathBuf::from("/a/c/d")
+    );
+    assert_eq!(normalize_lexically(Path::new("/../x")), PathBuf::from("/x"));
+    assert_eq!(
+        normalize_lexically(Path::new("../x/../y")),
+        PathBuf::from("../y")
+    );
+    let abs = absolutize_path(Path::new("../pressrun-data/./db"));
+    assert!(abs.is_absolute());
+    assert!(!abs.components().any(|c| matches!(
+        c,
+        std::path::Component::ParentDir | std::path::Component::CurDir
+    )));
+    assert!(abs.ends_with("pressrun-data/db"));
 }
