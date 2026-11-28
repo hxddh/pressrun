@@ -9,6 +9,7 @@ use crate::algolia::{
     first_comment_id_in_markdown, format_rebuttal_markdown_line,
     splice_rebuttal_line_under_first_comment, AlgoliaLongTailBundle,
 };
+use crate::briefing::markdown_link_target;
 use crate::client::{FetchOutcome, RadarFeeds, ZeliClient};
 use crate::config::{AppConfig, APP_NAME};
 use crate::db::{HydrationState, PaperRecord, SkepticHit, Store, StoryRecord};
@@ -660,7 +661,7 @@ fn append_related_papers_section(out: &mut String, papers: &[PaperRecord]) {
             title, p.paper_id, p.upvotes
         ));
         if let Some(ref repo) = p.github_repo {
-            out.push_str(&format!(" · [GitHub]({repo})"));
+            out.push_str(&format!(" · [GitHub]({})", markdown_link_target(repo)));
         }
         out.push_str(&format!(
             " · [arXiv](https://arxiv.org/abs/{})\n",
@@ -707,7 +708,7 @@ fn format_skeptic_hits(
         ));
         out.push_str("- **溯源链接**：");
         if let Some(ref u) = s.orig_url {
-            out.push_str(&format!("[原文]({u}) · "));
+            out.push_str(&format!("[原文]({}) · ", markdown_link_target(u)));
         }
         out.push_str(&format!(
             "[HN 讨论原帖]({hn_url}) · [Zeli 镜像]({zeli_url})\n"
@@ -780,7 +781,7 @@ fn format_algolia_fallback_bundle(
         ));
         out.push_str("- **溯源链接**：");
         if let Some(ref u) = h.url {
-            out.push_str(&format!("[原文]({u}) · "));
+            out.push_str(&format!("[原文]({}) · ", markdown_link_target(u)));
         }
         out.push_str(&format!("[HN 讨论原帖]({hn_url})\n"));
 
@@ -858,7 +859,7 @@ fn format_radar_results(
                 truncate_chars(s.display_summary(), 200)
             ));
             if let Some(ref u) = s.orig_url {
-                out.push_str(&format!("[项目/原文]({u}) · "));
+                out.push_str(&format!("[项目/原文]({}) · ", markdown_link_target(u)));
             }
             out.push_str(&format!("[HN]({hn_url}) · [Zeli]({zeli_url})\n"));
         }
@@ -895,10 +896,10 @@ fn format_radar_results(
                 )
             ));
             if let Some(ref repo) = p.github_repo {
-                out.push_str(&format!(" · [GitHub]({repo})"));
+                out.push_str(&format!(" · [GitHub]({})", markdown_link_target(repo)));
             }
             if let Some(ref page) = p.project_page {
-                out.push_str(&format!(" · [Project]({page})"));
+                out.push_str(&format!(" · [Project]({})", markdown_link_target(page)));
             }
             out.push_str(&format!(
                 " · [arXiv](https://arxiv.org/abs/{})\n",

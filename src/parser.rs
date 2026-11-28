@@ -121,6 +121,7 @@ pub fn parse_digest_md(raw: &str) -> Result<ParsedDigest> {
     let mut current_title: Option<String> = None;
     let mut current_meta_line: Option<String> = None;
     let mut summary_lines: Vec<String> = Vec::new();
+    let mut numbered_headings = 0usize;
 
     let flush_entry = |rank: u32,
                        title_opt: &mut Option<String>,
@@ -179,6 +180,12 @@ pub fn parse_digest_md(raw: &str) -> Result<ParsedDigest> {
                 &mut summary_lines,
                 &mut entries,
             );
+            if h2
+                .split_once(". ")
+                .is_some_and(|(n, _)| n.trim().parse::<u32>().is_ok())
+            {
+                numbered_headings += 1;
+            }
             let (rank, title) = parse_numbered_heading(h2, (entries.len() as u32) + 1);
             current_rank = rank;
             current_title = Some(title);
@@ -205,6 +212,15 @@ pub fn parse_digest_md(raw: &str) -> Result<ParsedDigest> {
         &mut summary_lines,
         &mut entries,
     );
+
+    // Upstream format drift (renamed `HN` link label, changed `▲` meta line, ...) must surface as an
+    // error, never as an "empty" digest that gets marked synced or pins an ETag with zero stories.
+    if numbered_headings > 0 && entries.is_empty() {
+        return Err(PressrunError::Parse(format!(
+            "digest format drift: {numbered_headings} numbered story headings but no parsable \
+             `▲ … [HN](…)` meta line"
+        )));
+    }
 
     Ok(ParsedDigest {
         date,

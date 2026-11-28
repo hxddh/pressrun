@@ -23,8 +23,8 @@ use pressrun::briefing::{
 use pressrun::client::ZeliClient;
 use pressrun::config::{AppConfig, DEFAULT_LAUNCHD_LABEL};
 use pressrun::daemon::{
-    enable_fd_append_mode, is_relevant_briefing_event, probe_active_daemon_pid,
-    rotate_logs_if_needed, DaemonLock, SyncScheduler,
+    enable_fd_append_mode, fold_briefing_events, is_relevant_briefing_event,
+    probe_active_daemon_pid, rotate_logs_if_needed, DaemonLock, SyncScheduler,
 };
 use pressrun::db::{is_story_mature, HydrationState, Store};
 use pressrun::launchd::{render_launchd_plist, LaunchdSpec};
@@ -48,7 +48,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/0.4.2 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/0.4.3 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -3244,4 +3244,102 @@ fn v042_absolutize_folds_parent_dir_components() {
         std::path::Component::ParentDir | std::path::Component::CurDir
     )));
     assert!(abs.ends_with("pressrun-data/db"));
+}
+
+#[test]
+fn v043_watch_debounce_batch_keeps_saved_edit_behind_today_event() {
+    let tmp = TempDir::new().unwrap();
+    let today_path = tmp.path().join("today.md");
+    let saved_path = tmp.path().join("saved.md");
+    let modify = |p: &PathBuf| Event {
+        kind: EventKind::Modify(ModifyKind::Any),
+        paths: vec![p.clone()],
+        attrs: Default::default(),
+    };
+    // First event is today.md; the saved.md edit arrives inside the 60 ms debounce window.
+    let batch = vec![modify(&today_path), modify(&saved_path)];
+    assert_eq!(
+        fold_briefing_events(&batch, &today_path, &saved_path),
+        (true, true),
+        "a saved.md edit queued behind a today.md event must still be reconciled"
+    );
+    let unrelated = vec![modify(&tmp.path().join(".today.md.swp"))];
+    assert_eq!(
+        fold_briefing_events(&unrelated, &today_path, &saved_path),
+        (false, false)
+    );
+}
+
+#[test]
+fn v043_mcp_reports_wrap_link_targets_with_spaces_or_parens() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let url = "https://example.com/Zigzag notes (draft).pdf";
+    store
+        .ingest_digest_entries(
+            &days_ago(2),
+            "en",
+            &[DigestEntry {
+                orig_url: Some(url.into()),
+                orig_domain: Some("example.com".into()),
+                ..entry(
+                    990_001,
+                    1,
+                    "Zigzag scheduler postmortem",
+                    "Zigzag broke prod.",
+                )
+            }],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let wrapped = format!("(<{url}>)");
+
+    let audit = build_skeptic_audit_report(&store, None, &cfg, "Zigzag", 30).unwrap();
+    assert!(
+        audit.contains(&format!("[原文]{wrapped}")),
+        "audit must wrap unsafe link targets: {audit}"
+    );
+
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hn_recent_radar\",\"arguments\":{\"topic\":\"Zigzag\",\"days\":30}}}\n";
+    let mut out = Vec::new();
+    serve_mcp_stdio(Cursor::new(input), &mut out, &store, None, &cfg).unwrap();
+    let resp: Value = serde_json::from_slice(&out).unwrap();
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("[项目/原文]{wrapped}")),
+        "radar must wrap unsafe link targets: {text}"
+    );
+}
+
+#[test]
+fn v043_digest_format_drift_is_an_error_not_an_empty_sync() {
+    // The `HN` link label was renamed upstream: every story would be dropped silently.
+    let drifted = "# Hacker News Daily Digest · 2026-11-20\n> language: en\n\n## 1. Story\n▲ 10 · 💬 2 · [Hacker News](https://news.ycombinator.com/item?id=1)\nSummary.\n";
+    let err = parse_digest_md(drifted).expect_err("drifted digest must not parse as empty");
+    assert!(err.to_string().contains("format drift"), "{err}");
+
+    // A genuinely empty digest (no story headings) still parses.
+    let empty =
+        parse_digest_md("# Hacker News Daily Digest · 2026-11-20\n> language: en\n").unwrap();
+    assert!(empty.entries.is_empty());
+
+    // Over the wire, a drifted immutable digest is not marked synced, so a later run retries it.
+    let tmp = TempDir::new().unwrap();
+    let (addr, handle) = spawn_route_server(vec![
+        ("/digest/2026-11-20.md".into(), drifted.into()),
+        ("/zh/digest/2026-11-20.md".into(), drifted.into()),
+    ]);
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    assert!(client
+        .sync_day(&store, &cfg, Some("2026-11-20"), false)
+        .is_err());
+    assert!(!store
+        .is_immutable_digest_synced("2026-11-20", "en")
+        .unwrap());
+    drop(client);
+    let _ = handle.join();
 }

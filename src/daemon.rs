@@ -307,3 +307,19 @@ pub fn is_relevant_briefing_event(event: &Event, watched_file: &Path) -> bool {
         .iter()
         .any(|p| p == watched_file || (target_name.is_some() && p.file_name() == target_name))
 }
+
+/// Folds a debounce batch of watcher events into `(touched_today, touched_saved)`. Every queued
+/// event counts, so a `saved.md` edit that lands right behind a `today.md` event is never drained
+/// away unseen.
+pub fn fold_briefing_events<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+    today_file: &Path,
+    saved_file: &Path,
+) -> (bool, bool) {
+    events.into_iter().fold((false, false), |(t, s), ev| {
+        (
+            t || is_relevant_briefing_event(ev, today_file),
+            s || is_relevant_briefing_event(ev, saved_file),
+        )
+    })
+}

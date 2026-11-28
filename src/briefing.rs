@@ -594,10 +594,10 @@ pub fn render_briefing_full(
                 title, p.paper_id, p.upvotes, author_tag
             ));
             if let Some(ref repo) = p.github_repo {
-                out.push_str(&format!(" · [GitHub]({repo})"));
+                out.push_str(&format!(" · [GitHub]({})", markdown_link_target(repo)));
             }
             if let Some(ref page) = p.project_page {
-                out.push_str(&format!(" · [Project]({page})"));
+                out.push_str(&format!(" · [Project]({})", markdown_link_target(page)));
             }
             out.push_str(&format!(
                 " · [arXiv](https://arxiv.org/abs/{})\n",

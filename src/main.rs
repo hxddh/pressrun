@@ -20,7 +20,7 @@ use pressrun::briefing::{
 use pressrun::client::ZeliClient;
 use pressrun::config::{absolutize_path, expand_tilde, AppConfig, APP_NAME, DEFAULT_LAUNCHD_LABEL};
 use pressrun::daemon::{
-    ensure_stdio_append_mode, install_shutdown_signal_handlers, is_relevant_briefing_event,
+    ensure_stdio_append_mode, fold_briefing_events, install_shutdown_signal_handlers,
     is_shutdown_requested, probe_active_daemon_pid, rotate_logs_if_needed, DaemonLock,
     SyncScheduler,
 };
@@ -808,11 +808,15 @@ fn run_watch_loop(
 
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(event)) => {
-                let touched_today = is_relevant_briefing_event(&event, &today_path);
-                let touched_saved = is_relevant_briefing_event(&event, &saved_path);
-                if touched_today || touched_saved {
+                if fold_briefing_events([&event], &today_path, &saved_path) != (false, false) {
+                    // Debounce, but classify every queued event: a `saved.md` edit right behind a
+                    // `today.md` event must not be drained away unseen.
                     thread::sleep(Duration::from_millis(60));
-                    while rx.try_recv().is_ok() {}
+                    let mut batch = vec![event];
+                    while let Ok(res) = rx.try_recv() {
+                        batch.extend(res.ok());
+                    }
+                    let (_, touched_saved) = fold_briefing_events(&batch, &today_path, &saved_path);
                     let mut bookmarks_changed = false;
                     if touched_saved {
                         match reconcile_saved_bookmarks_file(store, cfg, guard) {
