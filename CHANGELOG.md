@@ -4,6 +4,28 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.3] - 2026-11-28
+
+A small robustness release. No new dependencies, subcommands, config keys or MCP tools.
+
+### Fixed
+
+- **`--watch` debounce no longer drops a `saved.md` edit.** Events queued during the 60 ms debounce
+  window were drained without being looked at, so when the first event was `today.md` an unchecked
+  `[ ]` in `saved.md` that landed right behind it (sync tools, scripted edits, saving both files
+  together) was not reconciled until `saved.md` changed again. Every event in the batch now counts.
+- **MCP link targets match the briefing.** `hn_skeptic_audit` (local and Algolia reports) and
+  `hn_recent_radar` now wrap source, project, GitHub and paper URLs that contain spaces,
+  parentheses or `<` / `>` in `<…>`, exactly like `today.md` already did. Zeli serves such URLs
+  (it wraps them in `<…>` itself), and unwrapped they produced broken Markdown links. The
+  `today.md` / `saved.md` paper section's GitHub and Project links get the same treatment.
+- **Upstream digest format drift is an error, not an empty sync.** A Zeli digest with numbered
+  story headings but no parsable `▲ … [HN](…)` meta line used to parse as zero stories: an
+  immutable day was then marked synced for good, and `latest.md` pinned its ETag with an empty
+  `today.md`. It now fails the sync with `digest format drift`, so it is logged, retried with
+  backoff, and picked up again once the parser is fixed. Days with no story headings still parse
+  as empty.
+
 ## [0.4.2] - 2026-11-27
 
 A precision and protocol release. No new dependencies, subcommands, config keys or MCP tools.
