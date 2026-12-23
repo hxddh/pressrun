@@ -4,7 +4,7 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-23
 
 `audit` now quotes comments instead of threads, and the archive and checkboxes no longer lose data.
 No new dependencies, subcommands, config keys or MCP tools; tool names and parameters are unchanged
