@@ -4,6 +4,49 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-23
+
+`audit` now quotes comments instead of threads, and the archive and checkboxes no longer lose data.
+No new dependencies, subcommands, config keys or MCP tools; tool names and parameters are unchanged
+and existing databases open as they are.
+
+### Changed
+
+- **`hn_skeptic_audit` / `audit` was rewritten around comments.** It used to print the top comments of
+  threads that matched somewhere, and most of them never mentioned the subject. Every quote now
+  contains the subject's name. Candidates come from the local archive and one HN-wide Algolia
+  comment search (cached for an hour), are ranked by signs of first-hand experience, and are
+  de-duplicated; job threads are skipped. Passing mentions are labelled as such.
+- **Further words in `subject` are qualifiers**: `uv python`, `neon postgres`. Use one when a name is
+  ambiguous; a bare `uv` still mixes in ultraviolet light.
+- The report says which sources were searched, cached, offline or unavailable, so a failed search no
+  longer reads like "nobody discussed this".
+- `audit` no longer downloads Zeli story pages or Algolia comment trees. 2nd-level replies already
+  stored for bookmarks still appear in `saved.md`; new ones are not fetched.
+- **Focus and Folded keywords match titles only**, not summaries. Stories that already have a
+  section keep it.
+
+### Added
+
+- **The archive completes itself.** Each sync fetches closed days it missed during the past week
+  (never earlier than your oldest day), and fetches each day once more when its scores are final.
+  Previously a day the machine slept through was lost unless you ran a backfill, and yesterday could
+  be sealed with unfinished scores.
+
+### Fixed
+
+- **Boxes ticked while pressrun was fetching were overwritten.** `today.md` is re-read before every
+  rewrite.
+- **Upstream text could tick boxes.** Only pressrun's own checkbox lines are read back, so a
+  `- [x] … #hn-N` line inside a summary no longer bookmarks story N.
+- `sync --date` rejects anything but a real `YYYY-MM-DD` date, and a date without a digest is an
+  error; both used to replace `today.md` with an empty edition.
+- The date of the rolling "Past 24 Hours" `latest.md` is read from its `Refreshed` line.
+- An undecodable or oversized line no longer ends the MCP session; it is answered with `-32700`.
+- Unknown `radar` kinds are an error instead of an empty result, and huge `--days` / `--keep-days`
+  values no longer panic.
+- `today.md` and `saved.md` state that they are regenerated and that notes belong elsewhere.
+
 ## [0.4.3] - 2026-11-28
 
 A small robustness release. No new dependencies, subcommands, config keys or MCP tools.

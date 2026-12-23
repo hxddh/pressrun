@@ -1,250 +1,25 @@
 use std::io::{BufRead, Write};
-use std::thread;
 
-use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::algolia::{
-    compact_inline_markdown, fetch_algolia_long_tail_bundle, fetch_top_comment_rebuttal_with_agent,
-    first_comment_id_in_markdown, format_rebuttal_markdown_line,
-    splice_rebuttal_line_under_first_comment, AlgoliaLongTailBundle,
-};
+use crate::audit::build_skeptic_audit_report;
 use crate::briefing::markdown_link_target;
-use crate::client::{FetchOutcome, RadarFeeds, ZeliClient};
+use crate::client::{RadarFeeds, ZeliClient};
 use crate::config::{AppConfig, APP_NAME};
-use crate::db::{HydrationState, PaperRecord, SkepticHit, Store, StoryRecord};
+use crate::db::{PaperRecord, Store, StoryRecord};
 use crate::error::{PressrunError, Result};
-use crate::parser::{extract_searchable_domain, parse_story_md};
 
 const MAX_OUTPUT_CHARS: usize = 5_800;
 pub const MAX_MCP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
 
+const RADAR_KINDS: [&str; 4] = ["all", "show", "papers", "ratioed"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcFraming {
     LineDelimited,
     ContentLength,
-}
-
-pub fn build_skeptic_audit_report(
-    store: &Store,
-    client: Option<&ZeliClient>,
-    cfg: &AppConfig,
-    subject: &str,
-    days: u32,
-) -> Result<String> {
-    let normalized_subject = normalize_audit_subject(subject);
-    let subject_trimmed = normalized_subject.as_str();
-    if subject_trimmed.is_empty() {
-        return Ok("参数错误：`subject` 不能为空。".to_string());
-    }
-
-    let now_ts = Utc::now().timestamp();
-    let related_papers = store
-        .search_related_papers(subject_trimmed, days, 2)
-        .unwrap_or_default();
-    let mut hits = store.search_skeptic(subject_trimmed, days, 3)?;
-
-    if hits.is_empty() {
-        if let Ok(Some(cached_bundle)) =
-            store.load_algolia_bundle(subject_trimmed, days, 3600, client.is_none(), now_ts)
-        {
-            if !cached_bundle.is_empty() {
-                return Ok(format_algolia_fallback_bundle(
-                    subject_trimmed,
-                    days,
-                    &cached_bundle,
-                    &related_papers,
-                    true,
-                ));
-            }
-        }
-
-        if let Some(cli) = client.filter(|_| cfg.algolia_fallback) {
-            match fetch_algolia_long_tail_bundle(
-                cfg,
-                Some(cli.fast_agent()),
-                subject_trimmed,
-                days,
-                3,
-            ) {
-                Ok(bundle) if !bundle.is_empty() => {
-                    let _ = store.save_algolia_bundle(subject_trimmed, days, &bundle, now_ts);
-                    return Ok(format_algolia_fallback_bundle(
-                        subject_trimmed,
-                        days,
-                        &bundle,
-                        &related_papers,
-                        false,
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("[{APP_NAME} mcp] algolia fallback warning: {e}");
-                }
-            }
-        }
-
-        if !related_papers.is_empty() {
-            let mut out = format!(
-                "# 社区与开源论文审视报告：`{subject_trimmed}`（HN 讨论零匹配，命中 {} 篇关联论文）\n\n",
-                related_papers.len()
-            );
-            append_related_papers_section(&mut out, &related_papers);
-            out.push_str(&format!("\n*数据归因: via Zeli ({})*", cfg.base_url));
-            return Ok(out);
-        }
-
-        return Ok(format!(
-            "未在本地近 {days} 天双语归档与长尾检索中找到关于 \"{subject_trimmed}\" 的 Hacker News 讨论记录（零匹配，请勿推断或编造社区评价）。\n\n数据归因: via Zeli ({})",
-            cfg.base_url
-        ));
-    }
-
-    if let Some(cli) = client {
-        let tasks: Vec<(usize, i64, Option<String>)> = hits
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| {
-                h.story.hydration_state != HydrationState::Sealed && now_ts >= h.story.next_retry_at
-            })
-            .map(|(idx, h)| (idx, h.story.id, h.story.etag.clone()))
-            .collect();
-
-        let pre_existing_rebuttal_cid: Option<i64> = if cfg.algolia_fallback
-            && hits[0].story.top_rebuttal_md.is_none()
-            && should_refresh_rebuttal(&hits[0].story, now_ts)
-        {
-            hits[0]
-                .story
-                .comments_md
-                .as_deref()
-                .and_then(first_comment_id_in_markdown)
-        } else {
-            None
-        };
-
-        if !tasks.is_empty() || pre_existing_rebuttal_cid.is_some() {
-            let timeout_ms = cfg.mcp_hydration_timeout_ms;
-            let shared_agent = cli.fast_agent();
-            let (fetched, concurrent_reb) = thread::scope(|s| {
-                let zeli_handles: Vec<_> = tasks
-                    .into_iter()
-                    .map(|(idx, sid, etag)| {
-                        s.spawn(move || {
-                            let path = format!("/zh/story/{sid}.md");
-                            let res = cli.fetch_path(&path, etag.as_deref(), timeout_ms);
-                            (idx, sid, res)
-                        })
-                    })
-                    .collect();
-
-                let reb_handle = pre_existing_rebuttal_cid.map(|cid| {
-                    s.spawn(move || {
-                        fetch_top_comment_rebuttal_with_agent(cfg, Some(shared_agent), cid)
-                    })
-                });
-
-                let zeli_results: Vec<_> = zeli_handles
-                    .into_iter()
-                    .filter_map(|jh| jh.join().ok())
-                    .collect();
-                let reb_res = reb_handle.and_then(|jh| jh.join().ok()).flatten();
-                (zeli_results, reb_res)
-            });
-
-            for (idx, sid, outcome_res) in fetched {
-                match outcome_res {
-                    Ok(FetchOutcome::Ok { body, etag }) => {
-                        if let Ok(parsed) = parse_story_md(&body) {
-                            let _ = store.apply_story_detail(
-                                &parsed,
-                                etag.as_deref(),
-                                cfg.mature_hours,
-                                now_ts,
-                            );
-                        }
-                    }
-                    Ok(FetchOutcome::NotModified) => {
-                        let _ = store.record_story_not_modified(sid, cfg.mature_hours, now_ts);
-                    }
-                    Ok(FetchOutcome::NotFound) => {
-                        let _ = store.record_story_404_backoff(sid, 900, now_ts);
-                    }
-                    Err(e) => {
-                        eprintln!("[{APP_NAME} mcp] lazy hydration fallback for story {sid}: {e}");
-                    }
-                }
-                if let Ok(Some(refreshed)) = store.get_story(sid) {
-                    hits[idx].story = refreshed;
-                }
-            }
-
-            if pre_existing_rebuttal_cid.is_some() {
-                let reb_md = concurrent_reb.as_ref().map(format_rebuttal_markdown_line);
-                let _ = store.save_story_rebuttal(hits[0].story.id, reb_md.as_deref(), now_ts);
-                if let Some(md) = reb_md {
-                    hits[0].story.top_rebuttal_md = Some(md);
-                }
-                hits[0].story.rebuttal_fetched_at = now_ts;
-            }
-        }
-
-        if pre_existing_rebuttal_cid.is_none()
-            && cfg.algolia_fallback
-            && hits[0].story.top_rebuttal_md.is_none()
-            && should_refresh_rebuttal(&hits[0].story, now_ts)
-        {
-            if let Some(c_id) = hits[0]
-                .story
-                .comments_md
-                .as_deref()
-                .and_then(first_comment_id_in_markdown)
-            {
-                let reb = fetch_top_comment_rebuttal_with_agent(cfg, Some(cli.fast_agent()), c_id);
-                let reb_md = reb.as_ref().map(format_rebuttal_markdown_line);
-                let _ = store.save_story_rebuttal(hits[0].story.id, reb_md.as_deref(), now_ts);
-                if let Some(md) = reb_md {
-                    hits[0].story.top_rebuttal_md = Some(md);
-                }
-                hits[0].story.rebuttal_fetched_at = now_ts;
-            }
-        }
-    }
-
-    Ok(format_skeptic_hits(
-        subject_trimmed,
-        days,
-        &hits,
-        &related_papers,
-        &cfg.base_url,
-    ))
-}
-
-/// Turns `http(s)://` URL subjects into the same searchable key the archive stores in `orig_domain`
-/// (`github.com/owner/repo` without `.git`, or the bare host), leaving every other subject untouched.
-pub fn normalize_audit_subject(subject: &str) -> String {
-    let trimmed = subject.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        let scheme_len = if lower.starts_with("https://") { 8 } else { 7 };
-        let canonical = format!("{}{}", &lower[..scheme_len], &trimmed[scheme_len..]);
-        if let Some(key) = extract_searchable_domain(&canonical) {
-            return key;
-        }
-    }
-    trimmed.to_string()
-}
-
-fn should_refresh_rebuttal(story: &StoryRecord, now_ts: i64) -> bool {
-    if story.rebuttal_fetched_at == 0 {
-        return true;
-    }
-    if story.hydration_state == HydrationState::Sealed {
-        return false;
-    }
-    now_ts - story.rebuttal_fetched_at >= 900
 }
 
 /// Builds the radar report. When `client` is set, only the feeds `kind` needs are refreshed
@@ -266,6 +41,12 @@ pub fn build_recent_radar_report(
     days: u32,
     fetch_timeout_ms: u64,
 ) -> Result<String> {
+    if !RADAR_KINDS.contains(&kind) {
+        return Err(PressrunError::Config(format!(
+            "unknown radar kind `{kind}` (expected one of: {})",
+            RADAR_KINDS.join(", ")
+        )));
+    }
     let include_stories = matches!(kind, "all" | "show" | "ratioed");
     let include_papers = matches!(kind, "all" | "papers");
 
@@ -350,50 +131,41 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Reads one line into `out`. A line longer than `max_bytes` is consumed up to its newline and
+/// reported as `None`, so the stream stays in sync.
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
     out.clear();
+    let mut oversized = false;
     loop {
         let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(out.len());
-        }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            let take_len = nl_pos + 1;
-            if out.len() + take_len > max_bytes {
-                reader.consume(take_len);
-                return Err(PressrunError::Parse(format!(
-                    "MCP input line exceeded {max_bytes} bytes limit"
-                )));
-            }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take_len = newline.map_or(available.len(), |p| p + 1);
+        oversized |= out.len() + take_len > max_bytes;
+        if !oversized {
             out.extend_from_slice(&available[..take_len]);
-            reader.consume(take_len);
-            return Ok(out.len());
         }
-        let chunk_len = available.len();
-        if out.len() + chunk_len > max_bytes {
-            reader.consume(chunk_len);
-            return Err(PressrunError::Parse(format!(
-                "MCP input line exceeded {max_bytes} bytes limit"
-            )));
+        reader.consume(take_len);
+        if newline.is_some() || take_len == 0 {
+            return Ok((!oversized).then_some(out.len()));
         }
-        out.extend_from_slice(available);
-        reader.consume(chunk_len);
     }
 }
 
+/// Reads the next request. `Err` means the stream can no longer be framed (bad `Content-Length`);
+/// a broken line only yields a payload that fails JSON parsing, which is answered with `-32700`.
 pub fn read_next_rpc_frame<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFraming)>> {
     let mut line_buf = Vec::with_capacity(512);
     loop {
-        let n = read_bounded_line(reader, &mut line_buf, MAX_MCP_LINE_BYTES)?;
-        if n == 0 {
-            return Ok(None);
+        match read_bounded_line(reader, &mut line_buf, MAX_MCP_LINE_BYTES)? {
+            Some(0) => return Ok(None),
+            Some(_) => {}
+            None => return Ok(Some((String::new(), RpcFraming::LineDelimited))),
         }
-        let line_str = std::str::from_utf8(&line_buf)
-            .map_err(|e| PressrunError::Parse(format!("Invalid UTF-8 in MCP line: {e}")))?;
+        let line_str = String::from_utf8_lossy(&line_buf);
         let trimmed = line_str.trim();
         if trimmed.is_empty() {
             continue;
@@ -417,21 +189,14 @@ pub fn read_next_rpc_frame<R: BufRead>(reader: &mut R) -> Result<Option<(String,
             let mut hdr_buf = Vec::with_capacity(128);
             loop {
                 let hn = read_bounded_line(reader, &mut hdr_buf, MAX_MCP_HEADER_LINE_BYTES)?;
-                if hn == 0 {
-                    break;
-                }
-                let hdr_str = std::str::from_utf8(&hdr_buf).map_err(|e| {
-                    PressrunError::Parse(format!("Invalid UTF-8 in MCP header: {e}"))
-                })?;
-                if hdr_str.trim().is_empty() {
+                if hn == Some(0) || (hn.is_some() && hdr_buf.trim_ascii().is_empty()) {
                     break;
                 }
             }
 
             let mut body_buf = vec![0u8; content_len];
             reader.read_exact(&mut body_buf)?;
-            let body_str = String::from_utf8(body_buf)
-                .map_err(|e| PressrunError::Parse(format!("Invalid UTF-8 in MCP frame: {e}")))?;
+            let body_str = String::from_utf8_lossy(&body_buf).into_owned();
             return Ok(Some((body_str, RpcFraming::ContentLength)));
         }
 
@@ -498,13 +263,13 @@ fn handle_rpc_request(
                     {
                         "name": "hn_skeptic_audit",
                         "annotations": tool_annotations("HN Skeptic Audit", client.is_some()),
-                        "description": "Search bilingual Hacker News archives, top engineer comments (via Zeli), cached 2nd-level rebuttals, long-tail Algolia stories & Ask HN comments, and related open-source papers for real-world production postmortems, benchmark critiques, security lags, and billing gotchas before adopting a library, runtime, or service.",
+                        "description": "Before adopting a library, runtime or service, check what Hacker News commenters said about it. Searches a local bilingual archive and HN comments (via Algolia) and quotes only passages that name the subject, each linked to its comment: migrations, outages, benchmarks, pricing, maintainer replies. Also lists archived stories whose title names the subject. Quotes are unverified third-party opinions; the report says so when nothing was found or a source was unavailable.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "subject": {
                                     "type": "string",
-                                    "description": "Library, binary, service, domain, repo slug (e.g. rust/tokio), or CVE to audit (supports English and Chinese)."
+                                    "description": "Name, domain, repo slug (e.g. rust/tokio), http(s) URL or CVE. The first word is the subject; add a qualifier when the name is ambiguous: `uv python`, `neon postgres`. English names work best; Chinese searches the local archive."
                                 },
                                 "days": {
                                     "type": "integer",
@@ -528,7 +293,7 @@ fn handle_rpc_request(
                                 },
                                 "kind": {
                                     "type": "string",
-                                    "enum": ["all", "show", "papers", "ratioed"],
+                                    "enum": RADAR_KINDS,
                                     "default": "all"
                                 },
                                 "days": {
@@ -649,7 +414,7 @@ fn tool_err(id: Value, message: String) -> Value {
     })
 }
 
-fn append_related_papers_section(out: &mut String, papers: &[PaperRecord]) {
+pub(crate) fn append_related_papers_section(out: &mut String, papers: &[PaperRecord]) {
     if papers.is_empty() {
         return;
     }
@@ -669,167 +434,6 @@ fn append_related_papers_section(out: &mut String, papers: &[PaperRecord]) {
         ));
     }
     out.push('\n');
-}
-
-fn format_skeptic_hits(
-    subject: &str,
-    days: u32,
-    hits: &[SkepticHit],
-    related_papers: &[PaperRecord],
-    base_url: &str,
-) -> String {
-    let base = base_url.trim_end_matches('/');
-    let mut out = format!(
-        "# HN 生产踩坑与社区审视报告：`{subject}`（近 {days} 天 Top {} 信号）\n\n",
-        hits.len()
-    );
-
-    let per_hit_comment_budget = 1_150usize;
-
-    for (idx, hit) in hits.iter().enumerate() {
-        let s = &hit.story;
-        let snap_date = s.submitted_date.as_deref().unwrap_or(&s.first_seen_date);
-        let zeli_url = format!("{base}/zh/story/{}", s.id);
-        let hn_url = format!("https://news.ycombinator.com/item?id={}", s.id);
-
-        out.push_str(&format!("## [{}] {}", idx + 1, s.display_title_zh()));
-        if let (Some(en), Some(zh)) = (&s.title_en, &s.title_zh) {
-            if en != zh {
-                out.push_str(&format!(" ({en})"));
-            }
-        }
-        out.push('\n');
-
-        out.push_str(&format!(
-            "- **快照指标**：`{snap_date}` · ▲ {} · 💬 {}（争议比 `{:.2}`）\n",
-            s.score,
-            s.comments_count,
-            s.controversy_ratio()
-        ));
-        out.push_str("- **溯源链接**：");
-        if let Some(ref u) = s.orig_url {
-            out.push_str(&format!("[原文]({}) · ", markdown_link_target(u)));
-        }
-        out.push_str(&format!(
-            "[HN 讨论原帖]({hn_url}) · [Zeli 镜像]({zeli_url})\n"
-        ));
-
-        let sum = s.display_summary();
-        if !sum.is_empty() {
-            out.push_str(&format!(
-                "- **【原文核心主张】**：{}\n",
-                truncate_chars(sum, 360)
-            ));
-        }
-        if let Some(ref q) = s.key_quote {
-            out.push_str(&format!("  > 原文金句：\"{}\"\n", truncate_chars(q, 200)));
-        }
-
-        if let Some(ref c_md) = s.comments_md {
-            out.push_str("- **【HN 工程师质疑与实测反馈】**：\n");
-            let enriched =
-                splice_rebuttal_line_under_first_comment(c_md, s.top_rebuttal_md.as_deref());
-            let trimmed_comments = truncate_markdown_safe(&enriched, per_hit_comment_budget);
-            for line in trimmed_comments.lines() {
-                out.push_str("  ");
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else {
-            out.push_str("- **【HN 工程师质疑与实测反馈】**：*（当前仅缓存摘要快照，高赞长评尚未生成或处于离线模式；请结合 HN 原帖核查。）*\n");
-        }
-        out.push('\n');
-    }
-
-    append_related_papers_section(&mut out, related_papers);
-
-    if out.chars().count() > MAX_OUTPUT_CHARS {
-        // The budget notice carries its own `…`, so truncate without the default ellipsis.
-        out = truncate_markdown_inner(&out, MAX_OUTPUT_CHARS, false);
-        out.push_str("\n\n…（已按上下文预算截断）");
-    }
-
-    out.push_str(&format!(
-        "\n*注：分数与评论数为抓取快照，AI 摘要与评论译文未经人工核查 · via Zeli ({base})*"
-    ));
-    out
-}
-
-fn format_algolia_fallback_bundle(
-    subject: &str,
-    days: u32,
-    bundle: &AlgoliaLongTailBundle,
-    related_papers: &[PaperRecord],
-    from_cache: bool,
-) -> String {
-    let total_hits = bundle.stories.len() + bundle.field_comments.len();
-    let cache_tag = if from_cache {
-        " · 本地 SQLite 缓存"
-    } else {
-        ""
-    };
-    let mut out = format!(
-        "# HN 长尾社区审视报告：`{subject}`（Zeli 首页归档未收录，经 HN Algolia 近 {days} 天兜底命中 {total_hits} 条{cache_tag}）\n\n"
-    );
-
-    for (idx, h) in bundle.stories.iter().enumerate() {
-        let hn_url = format!("https://news.ycombinator.com/item?id={}", h.id);
-        out.push_str(&format!("## [{}] {}\n", idx + 1, h.title));
-        out.push_str(&format!(
-            "- **快照指标**：`{}` · ▲ {} · 💬 {}\n",
-            h.created_date, h.points, h.num_comments
-        ));
-        out.push_str("- **溯源链接**：");
-        if let Some(ref u) = h.url {
-            out.push_str(&format!("[原文]({}) · ", markdown_link_target(u)));
-        }
-        out.push_str(&format!("[HN 讨论原帖]({hn_url})\n"));
-
-        if !h.top_comments.is_empty() {
-            out.push_str("- **【HN 社区评论与二级回应】**：\n");
-            for c in &h.top_comments {
-                let c_url = format!("https://news.ycombinator.com/item?id={}", c.id);
-                out.push_str(&format!(
-                    "  **[{}]({c_url})**：{}\n",
-                    c.author,
-                    compact_inline_markdown(&c.text, 320)
-                ));
-                if let Some(ref reb) = c.top_reply {
-                    let r_url = format!("https://news.ycombinator.com/item?id={}", reb.comment_id);
-                    out.push_str(&format!(
-                        "  > ↳ **[二楼回应 · {}]({r_url})**：{}\n",
-                        reb.author,
-                        compact_inline_markdown(&reb.body, 240)
-                    ));
-                }
-            }
-        }
-        out.push('\n');
-    }
-
-    if !bundle.field_comments.is_empty() {
-        out.push_str("## 关联讨论串内的工程师实战踩坑评论（Ask HN / 评论全文检索）\n\n");
-        for c in &bundle.field_comments {
-            let c_url = format!("https://news.ycombinator.com/item?id={}", c.comment_id);
-            let s_url = format!("https://news.ycombinator.com/item?id={}", c.story_id);
-            out.push_str(&format!(
-                "- **[{}]({c_url})** 于《[{}]({s_url})》（`{}`）：{}\n",
-                c.author,
-                c.story_title,
-                c.created_date,
-                compact_inline_markdown(&c.text, 360)
-            ));
-        }
-        out.push('\n');
-    }
-
-    append_related_papers_section(&mut out, related_papers);
-
-    if out.chars().count() > MAX_OUTPUT_CHARS {
-        out = truncate_markdown_safe(&out, MAX_OUTPUT_CHARS);
-    }
-    out.push_str("\n*数据源: Hacker News Algolia API (https://hn.algolia.com)*");
-    out
 }
 
 fn format_radar_results(
@@ -916,7 +520,7 @@ fn format_radar_results(
     out
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut iter = s.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {
@@ -933,10 +537,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 ///   (balanced-parenthesis URLs supported), never on ordinary brackets such as `arr[0]`;
 /// - closes a dangling ```` ``` ```` fence with the same indentation / `>` quote prefix it opened with.
 pub fn truncate_markdown_safe(s: &str, max_chars: usize) -> String {
-    truncate_markdown_inner(s, max_chars, true)
-}
-
-fn truncate_markdown_inner(s: &str, max_chars: usize, with_ellipsis: bool) -> String {
     let mut iter = s.chars();
     let mut head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_none() {
@@ -948,9 +548,7 @@ fn truncate_markdown_inner(s: &str, max_chars: usize, with_ellipsis: bool) -> St
         head.truncate(nl_pos);
         drop_trailing_orphan_headers(&mut head);
         close_dangling_code_fence(&mut head);
-        if with_ellipsis {
-            head.push_str("\n…");
-        }
+        head.push_str("\n…");
         return head;
     }
 
@@ -958,9 +556,7 @@ fn truncate_markdown_inner(s: &str, max_chars: usize, with_ellipsis: bool) -> St
         head.truncate(cut_at);
     }
     let mut out = head.trim_end().to_string();
-    if with_ellipsis {
-        out.push('…');
-    }
+    out.push('…');
     close_dangling_code_fence(&mut out);
     out
 }

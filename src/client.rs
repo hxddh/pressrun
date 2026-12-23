@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, APP_NAME};
 use crate::daemon::is_shutdown_requested;
 use crate::db::{HydrationState, Store};
 use crate::error::{PressrunError, Result};
@@ -12,6 +12,10 @@ use crate::parser::{
 };
 
 pub const MAX_HTTP_BODY_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How far back [`ZeliClient::settle_recent_days`] looks. Matches the minimum `prune` retention, so
+/// it never downloads days that `prune` just removed.
+pub const SETTLE_WINDOW_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchOutcome {
@@ -153,7 +157,9 @@ impl ZeliClient {
         let today_utc = Utc::now().format("%Y-%m-%d").to_string();
 
         if let Some(date) = target_date.filter(|d| *d != today_utc) {
-            let immutable = date < today_utc.as_str();
+            // The story list closes with the UTC day, but scores settle during the following day, so
+            // a digest is only final (never fetched again) once two UTC midnights have passed.
+            let immutable = date < days_before_today(1).as_str();
             let existing_max = store.current_max_digest_slot(date)?;
             let en_done = store.is_any_digest_synced(date, "en")?;
             let zh_done = store.is_any_digest_synced(date, "zh")?;
@@ -270,6 +276,41 @@ impl ZeliClient {
             return Ok(today_utc);
         }
         Ok(store.latest_digest_story_date()?.unwrap_or(today_utc))
+    }
+
+    /// Completes the archive from the dated digests: fetches yesterday once it has closed, any day of
+    /// the last [`SETTLE_WINDOW_DAYS`] the daemon missed (laptop asleep, offline), and each day a
+    /// second time when its scores are final. Never reaches back before the oldest archived day.
+    ///
+    /// Returns the dates that were fetched. Failures are logged and retried by the next sync.
+    pub fn settle_recent_days(&self, store: &Store, cfg: &AppConfig) -> Result<Vec<String>> {
+        let oldest = store.oldest_digest_story_date()?;
+        let mut settled = Vec::new();
+        for n in 1..=SETTLE_WINDOW_DAYS {
+            let date = days_before_today(n);
+            if n > 1 && oldest.as_deref().is_none_or(|o| date.as_str() < o) {
+                break;
+            }
+            let is_final = store.is_immutable_digest_synced(&date, "en")?
+                && store.is_immutable_digest_synced(&date, "zh")?;
+            let is_synced = store.is_any_digest_synced(&date, "en")?
+                && store.is_any_digest_synced(&date, "zh")?;
+            if is_final || (n == 1 && is_synced) {
+                continue;
+            }
+            if is_shutdown_requested() {
+                break;
+            }
+            if !settled.is_empty() {
+                std::thread::sleep(Duration::from_millis(cfg.backfill_delay_ms));
+            }
+            if let Err(e) = self.sync_day(store, cfg, Some(&date), false) {
+                eprintln!("[{APP_NAME}] archive completion warning for {date}: {e}");
+                break;
+            }
+            settled.push(date);
+        }
+        Ok(settled)
     }
 
     pub fn sync_radar_feeds(&self, store: &Store, cfg: &AppConfig, force: bool) -> Result<()> {
@@ -397,6 +438,12 @@ impl RadarFeeds {
         show: true,
         papers: true,
     };
+}
+
+fn days_before_today(n: i64) -> String {
+    (Utc::now().date_naive() - chrono::Duration::days(n))
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 fn abort_if_shutdown() -> Result<()> {

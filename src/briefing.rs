@@ -10,7 +10,7 @@ use crate::algolia::splice_rebuttal_line_under_first_comment;
 use crate::client::ZeliClient;
 use crate::config::{AppConfig, TriageRules};
 use crate::daemon::is_shutdown_requested;
-use crate::db::{HydrationState, PaperRecord, Store, StoryRecord};
+use crate::db::{HydrationState, PaperRecord, Store, StoryRecord, MAX_LOOKBACK_DAYS};
 use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +104,19 @@ pub fn parse_briefing_header_date(md: &str) -> Option<String> {
     Some(candidate.to_string())
 }
 
+/// Labels of the only two checkbox lines pressrun writes, and therefore the only ones it reads back.
+const EXPAND_LABEL: &str = "展开社区高赞长评";
+const SAVED_LABEL: &str = "已收藏";
+
+/// Upstream text rendered outside a blockquote must not look like one of our checkbox lines.
+/// The escape is invisible in rendered Markdown.
+fn defuse_checkbox_markers(text: &str) -> String {
+    text.replace("#hn-", "\\#hn-")
+}
+
+/// Collects `(checked, unchecked)` story ids from pressrun's own checkbox lines
+/// (`- [x] 展开社区高赞长评 #hn-1`, `- [x] 已收藏 #hn-1`). Task lists inside upstream text or user
+/// notes are ignored.
 pub fn parse_checkbox_states(md: &str) -> (HashSet<i64>, HashSet<i64>) {
     let mut checked = HashSet::new();
     let mut unchecked = HashSet::new();
@@ -123,7 +136,11 @@ pub fn parse_checkbox_states(md: &str) -> (HashSet<i64>, HashSet<i64>) {
         };
 
         if let Some(state) = is_checked {
-            if let Some((_, after)) = trimmed.split_once("#hn-") {
+            let label_and_id = trimmed[6..].trim_start();
+            if let Some(after) = [EXPAND_LABEL, SAVED_LABEL]
+                .iter()
+                .find_map(|label| label_and_id.strip_prefix(label)?.strip_prefix(" #hn-"))
+            {
                 let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(id) = digits.parse::<i64>() {
                     if state {
@@ -244,6 +261,28 @@ fn apply_checkbox_text_to_store(
     Ok(hydrated_count)
 }
 
+/// Applies `existing_md`, then re-reads the file: hydrating a story can take seconds, and boxes the
+/// user ticks meanwhile must be applied (and hydrated) too instead of being overwritten by the next
+/// render. Returns the text the store now reflects and the number of hydrated stories.
+fn apply_checkboxes_until_stable(
+    store: &Store,
+    client: Option<&ZeliClient>,
+    cfg: &AppConfig,
+    md_path: &Path,
+    existing_md: String,
+) -> Result<(String, usize)> {
+    let mut applied = existing_md;
+    let mut hydrated = apply_checkbox_text_to_store(store, client, cfg, &applied)?;
+    loop {
+        let current = match fs::read_to_string(md_path) {
+            Ok(s) if s != applied => s,
+            _ => return Ok((applied, hydrated)),
+        };
+        hydrated += apply_checkbox_text_to_store(store, client, cfg, &current)?;
+        applied = current;
+    }
+}
+
 /// Captures `[x]` / `[ ]` checkbox edits from `md_path` into SQLite (and hydrates newly checked items)
 /// **without** rewriting `md_path`.
 pub fn ingest_briefing_checkboxes_only(
@@ -261,7 +300,7 @@ pub fn ingest_briefing_checkboxes_only(
     if guard.is_self_write(md_path, &existing) {
         return Ok(0);
     }
-    apply_checkbox_text_to_store(store, client, cfg, &existing)
+    Ok(apply_checkboxes_until_stable(store, client, cfg, md_path, existing)?.1)
 }
 
 /// Automatically retries comment hydration on previously checked (`user_checked = 1`) stories whose
@@ -373,10 +412,10 @@ pub fn reconcile_briefing_file(
         return Ok(0);
     }
 
-    // Read once, parse header date if self-describing, and reconcile without double disk read!
+    let (applied, hydrated_count) =
+        apply_checkboxes_until_stable(store, client, cfg, md_path, existing)?;
     let effective_date =
-        parse_briefing_header_date(&existing).unwrap_or_else(|| fallback_date.to_string());
-    let hydrated_count = apply_checkbox_text_to_store(store, client, cfg, &existing)?;
+        parse_briefing_header_date(&applied).unwrap_or_else(|| fallback_date.to_string());
     let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
 
     let is_archive_file = md_path
@@ -434,7 +473,7 @@ pub fn prune_archive_files(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e.into()),
     };
-    let cutoff = today - chrono::Duration::days(i64::from(keep_days.max(7)));
+    let cutoff = today - chrono::Duration::days(i64::from(keep_days.clamp(7, MAX_LOOKBACK_DAYS)));
     let bookmarked = store.bookmarked_story_ids()?;
     let mut deleted = 0usize;
 
@@ -553,7 +592,7 @@ pub fn render_briefing_full(
     }
     out.push('\n');
     out.push_str(&format!(
-        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n\n"
+        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n> 本文件会自动重写：只识别 `today.md` 里的勾选，批注请写到其他笔记。\n\n"
     ));
 
     if !focus.is_empty() {
@@ -649,7 +688,7 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
     let mut out = String::with_capacity(stories.len() * 480 + 256);
     out.push_str("# Pressrun 永久收藏夹 · Saved Reading Ledger\n\n");
     out.push_str(&format!(
-        "> 共收藏 {} 篇（在 `today.md` 中勾选展开长评即自动沉淀至此；在 `today.md` 中取消勾选仅折叠评论不会丢失收藏。若需移出收藏夹，将下方 `[x]` 改为 `[ ]` 保存即可。）\n\n",
+        "> 共收藏 {} 篇（在 `today.md` 中勾选展开长评即自动沉淀至此；在 `today.md` 中取消勾选仅折叠评论不会丢失收藏。若需移出收藏夹，将下方 `[x]` 改为 `[ ]` 保存即可。）\n> 本文件会自动重写：只识别勾选，批注请写到其他笔记。\n\n",
         stories.len()
     ));
 
@@ -662,7 +701,7 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
             s.first_seen_date
         ));
         out.push_str(&format!(
-            "- [x] 已收藏 #hn-{} · ▲ {} · 💬 {}",
+            "- [x] {SAVED_LABEL} #hn-{} · ▲ {} · 💬 {}",
             s.id, s.score, s.comments_count
         ));
         if let Some(ref u) = s.orig_url {
@@ -674,11 +713,14 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
         ));
         let summary = s.display_summary();
         if !summary.is_empty() {
-            out.push_str(summary);
+            out.push_str(&defuse_checkbox_markers(summary));
             out.push_str("\n\n");
         }
         if let Some(ref q) = s.key_quote {
-            out.push_str(&format!("> **Key quote:** {q}\n\n"));
+            out.push_str(&format!(
+                "> **Key quote:** {}\n\n",
+                defuse_checkbox_markers(q)
+            ));
         }
         // Keep hydrated community comments (plus any cached 2nd-level rebuttal) with the bookmark so the
         // ledger stays fully readable offline; collapsed by default to keep the ledger scannable.
@@ -750,20 +792,20 @@ fn render_story_block(
 
     let summary = s.display_summary();
     if !summary.is_empty() {
-        out.push_str(summary);
+        out.push_str(&defuse_checkbox_markers(summary));
         out.push_str("\n\n");
     }
 
     let check_mark = if s.user_checked { "x" } else { " " };
-    out.push_str(&format!(
-        "- [{check_mark}] 展开社区高赞长评 #hn-{}\n\n",
-        s.id
-    ));
+    out.push_str(&format!("- [{check_mark}] {EXPAND_LABEL} #hn-{}\n\n", s.id));
 
     if s.user_checked {
         out.push_str("<details open>\n<summary>精选金句与社区高赞长评（via Zeli）</summary>\n\n");
         if let Some(ref q) = s.key_quote {
-            out.push_str(&format!("> **Key quote:** {q}\n\n"));
+            out.push_str(&format!(
+                "> **Key quote:** {}\n\n",
+                defuse_checkbox_markers(q)
+            ));
         }
         if let Some(ref c_md) = s.comments_md {
             out.push_str(c_md);
@@ -803,13 +845,13 @@ pub fn markdown_link_target(url: &str) -> String {
     }
 }
 
+/// Keywords match titles only (and `focus_domains` the domain): a summary that mentions "agent" or
+/// "存储" in passing says nothing about what the story is about.
 pub fn classify_story(s: &StoryRecord, triage: &TriageRules) -> StoryBucket {
     let text = format!(
-        "{} {} {} {}",
+        "{} {}",
         s.title_en.as_deref().unwrap_or(""),
-        s.title_zh.as_deref().unwrap_or(""),
-        s.summary_en.as_deref().unwrap_or(""),
-        s.summary_zh.as_deref().unwrap_or("")
+        s.title_zh.as_deref().unwrap_or("")
     )
     .to_lowercase();
     let domain = s.orig_domain.as_deref().unwrap_or("").to_lowercase();

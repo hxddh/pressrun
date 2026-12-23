@@ -158,6 +158,17 @@ pub fn parse_digest_md(raw: &str) -> Result<ParsedDigest> {
             }
             continue;
         }
+        // The rolling `latest.md` ("Hacker News · Past 24 Hours") has no date in its H1, only
+        // `> Refreshed: YYYY-MM-DD HH:MM UTC`.
+        if current_title.is_none() && date.is_none() {
+            if let Some(rest) = line.strip_prefix("> Refreshed: ") {
+                date = rest
+                    .get(0..10)
+                    .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+                    .map(ToString::to_string);
+                continue;
+            }
+        }
         if current_title.is_none() && line.starts_with('>') && line.contains("language:") {
             if let Some((_, lang_part)) = line.split_once("language:") {
                 let code = lang_part

@@ -4,9 +4,8 @@ use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 
-use crate::algolia::AlgoliaLongTailBundle;
 use crate::error::Result;
 use crate::parser::{DailyPaperItem, DigestEntry, HnContentItem, ParsedStoryDetail};
 
@@ -54,8 +53,8 @@ pub struct StoryRecord {
     pub submitted_date: Option<String>,
     pub submitted_ts: Option<i64>,
     pub bookmarked: bool,
+    /// 2nd-level reply cached by pressrun < 0.5; still rendered in `saved.md`, never fetched anymore.
     pub top_rebuttal_md: Option<String>,
-    pub rebuttal_fetched_at: i64,
 }
 
 impl StoryRecord {
@@ -135,12 +134,15 @@ pub struct PruneStats {
     pub algolia_cache_deleted: usize,
 }
 
+/// Upper bound for every "last N days" window (100 years).
+pub const MAX_LOOKBACK_DAYS: u32 = 36_500;
+
 const STORY_SELECT_COLS: &str =
     "id, first_seen_date, edition_slot, edition_rank, pinned_bucket, author, story_type, \
     orig_url, orig_domain, score, comments_count, title_en, title_zh, \
     summary_en, summary_zh, key_quote, comments_md, etag, \
     hydration_state, next_retry_at, user_checked, submitted_date, \
-    submitted_ts, bookmarked, top_rebuttal_md, rebuttal_fetched_at";
+    submitted_ts, bookmarked, top_rebuttal_md";
 
 pub struct Store {
     conn: Connection,
@@ -397,6 +399,16 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT MAX(first_seen_date) FROM stories WHERE edition_slot >= 1 AND edition_slot < 99",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn oldest_digest_story_date(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT MIN(first_seen_date) FROM stories WHERE edition_slot >= 1 AND edition_slot < 99",
                 [],
                 |r| r.get(0),
             )
@@ -754,53 +766,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_story_rebuttal(
+    /// Caches Algolia-derived data strictly inside `algolia_cache` as JSON, never in `stories`.
+    pub fn save_algolia_cache<T: Serialize>(
         &self,
-        id: i64,
-        rebuttal_md: Option<&str>,
+        key: &str,
+        value: &T,
         now_ts: i64,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE stories SET
-                top_rebuttal_md = COALESCE(?2, top_rebuttal_md),
-                rebuttal_fetched_at = ?3
-             WHERE id = ?1",
-            params![id, rebuttal_md, now_ts],
-        )?;
-        Ok(())
-    }
-
-    /// Saves an Algolia long-tail bundle strictly inside `algolia_cache` (without polluting `stories` / `stories_fts`
-    /// with fake non-Zeli rows), preserving all 3 top comments, all 2nd-level rebuttals, and `Ask HN` field comments.
-    pub fn save_algolia_bundle(
-        &self,
-        subject: &str,
-        days: u32,
-        bundle: &AlgoliaLongTailBundle,
-        now_ts: i64,
-    ) -> Result<()> {
-        let key = algolia_cache_key(subject, days);
-        let serialized = serde_json::to_string(bundle)?;
         self.conn.execute(
             "INSERT INTO algolia_cache (cache_key, bundle_json, fetched_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(cache_key) DO UPDATE SET
                bundle_json = excluded.bundle_json,
                fetched_at = excluded.fetched_at",
-            params![key, serialized, now_ts],
+            params![key, serde_json::to_string(value)?, now_ts],
         )?;
         Ok(())
     }
 
-    pub fn load_algolia_bundle(
-        &self,
-        subject: &str,
-        days: u32,
-        max_age_secs: i64,
-        allow_stale: bool,
-        now_ts: i64,
-    ) -> Result<Option<AlgoliaLongTailBundle>> {
-        let key = algolia_cache_key(subject, days);
+    /// Loads a cached value together with the timestamp it was fetched at.
+    pub fn load_algolia_cache<T: DeserializeOwned>(&self, key: &str) -> Result<Option<(T, i64)>> {
         let row: Option<(String, i64)> = self
             .conn
             .query_row(
@@ -810,11 +795,8 @@ impl Store {
             )
             .optional()?;
         match row {
-            Some((raw, fetched_at)) if allow_stale || (now_ts - fetched_at <= max_age_secs) => {
-                let parsed: AlgoliaLongTailBundle = serde_json::from_str(&raw)?;
-                Ok(Some(parsed))
-            }
-            _ => Ok(None),
+            Some((raw, fetched_at)) => Ok(Some((serde_json::from_str(&raw)?, fetched_at))),
+            None => Ok(None),
         }
     }
 
@@ -937,10 +919,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let cutoff_date = (Utc::now().date_naive()
-            - chrono::Duration::days(i64::from(lookback_days)))
-        .format("%Y-%m-%d")
-        .to_string();
+        let cutoff_date = cutoff_date(lookback_days);
 
         let all_query_tokens = tokens.clone();
         let (trigram_tokens, short_tokens): (Vec<String>, Vec<String>) =
@@ -975,7 +954,7 @@ impl Store {
                         s.orig_url, s.orig_domain, s.score, s.comments_count, s.title_en, s.title_zh,
                         s.summary_en, s.summary_zh, s.key_quote, s.comments_md, s.etag,
                         s.hydration_state, s.next_retry_at, s.user_checked, s.submitted_date,
-                        s.submitted_ts, s.bookmarked, s.top_rebuttal_md, s.rebuttal_fetched_at,
+                        s.submitted_ts, s.bookmarked, s.top_rebuttal_md,
                         bm25(stories_fts, 3.0, 3.0, 2.5, 1.2, 1.2, 1.5, 1.8) AS raw_bm25
                  FROM stories_fts
                  JOIN stories s ON s.id = stories_fts.rowid
@@ -989,7 +968,7 @@ impl Store {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(bind.iter()), |r| {
                 let story = row_to_story(r)?;
-                let bm25_val: f64 = r.get(26)?;
+                let bm25_val: f64 = r.get(25)?;
                 Ok((story, bm25_val.abs().max(0.1)))
             })?;
 
@@ -1073,10 +1052,7 @@ impl Store {
         lookback_days: u32,
         limit: usize,
     ) -> Result<Vec<StoryRecord>> {
-        let cutoff_date = (Utc::now().date_naive()
-            - chrono::Duration::days(i64::from(lookback_days)))
-        .format("%Y-%m-%d")
-        .to_string();
+        let cutoff_date = cutoff_date(lookback_days);
         let tokens = topic.map(split_search_tokens).unwrap_or_default();
 
         let mut where_sql = String::from("first_seen_date >= ?1 AND edition_slot >= 0");
@@ -1152,10 +1128,7 @@ impl Store {
         limit: usize,
         include_summary: bool,
     ) -> Result<Vec<PaperRecord>> {
-        let cutoff_date = (Utc::now().date_naive()
-            - chrono::Duration::days(i64::from(lookback_days)))
-        .format("%Y-%m-%d")
-        .to_string();
+        let cutoff_date = cutoff_date(lookback_days);
         let tokens = topic.map(split_search_tokens).unwrap_or_default();
         let haystack = if include_summary {
             "LOWER(COALESCE(title_en,'') || ' ' || COALESCE(title_zh,'') || ' ' || \
@@ -1296,10 +1269,7 @@ impl Store {
     /// remain re-fetchable on demand, prunes old papers & Algolia cache, and checkpoints WAL.
     pub fn prune_old_records(&mut self, keep_days: u32, now_ts: i64) -> Result<PruneStats> {
         let clamped_days = keep_days.max(7);
-        let cutoff_date = (Utc::now().date_naive()
-            - chrono::Duration::days(i64::from(clamped_days)))
-        .format("%Y-%m-%d")
-        .to_string();
+        let cutoff_date = cutoff_date(clamped_days);
         let cache_cutoff_ts = now_ts - 7 * 86_400;
 
         let tx = self.conn.transaction()?;
@@ -1336,6 +1306,13 @@ impl Store {
     }
 }
 
+/// `today - days` as `YYYY-MM-DD`. Absurdly large windows are capped instead of overflowing chrono.
+fn cutoff_date(days: u32) -> String {
+    (Utc::now().date_naive() - chrono::Duration::days(i64::from(days.min(MAX_LOOKBACK_DAYS))))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 fn ensure_table_column(
     conn: &Connection,
     table: &str,
@@ -1352,10 +1329,6 @@ fn ensure_table_column(
         ))?;
     }
     Ok(())
-}
-
-fn algolia_cache_key(subject: &str, days: u32) -> String {
-    format!("{}::{}", subject.trim().to_lowercase(), days)
 }
 
 fn row_to_story(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoryRecord> {
@@ -1385,7 +1358,6 @@ fn row_to_story(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoryRecord> {
         submitted_ts: r.get(22)?,
         bookmarked: r.get::<_, i64>(23)? != 0,
         top_rebuttal_md: r.get(24)?,
-        rebuttal_fetched_at: r.get(25)?,
     })
 }
 

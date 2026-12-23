@@ -1,4 +1,5 @@
 pub mod algolia;
+pub mod audit;
 pub mod briefing;
 pub mod client;
 pub mod config;

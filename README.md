@@ -2,13 +2,13 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md`) and **Skeptic & Radar MCP server** (stdio JSON-RPC 2.0). Bilingual digests and comment translations come from [Zeli](https://zeli.app/docs), with long-tail story and comment fallback through the official [HN Algolia API](https://hn.algolia.com/api).
+A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md`) and **Skeptic & Radar MCP server** (stdio JSON-RPC 2.0). Bilingual digests and comment translations come from [Zeli](https://zeli.app/docs), and HN-wide comment search from the official [HN Algolia API](https://hn.algolia.com/api).
 
 ## Why pressrun?
 
 1. **A calm, slot-pinned morning edition (`today.md`).** English and Chinese digests are merged into one local SQLite WAL store. Each story's section (Focus, High Controversy, Front Page, Folded) and position are fixed when it first arrives, so hourly score changes never move what you are reading.
-2. **Expand comments with `[x]`; bookmarks persist (`saved.md`).** In any editor (Obsidian, Vim, VS Code, Zed), change `- [ ] 展开社区高赞长评 #hn-{id}` to `[x]`. pressrun fetches curated community comments inline and saves the story to `saved.md`. Unchecking in `today.md` only folds the comments; unchecking in `saved.md` removes the bookmark.
-3. **A field-report check for coding agents (`pressrun mcp`).** Two focused MCP tools let Claude Code, Cursor or Codex look up real HN production postmortems, maintainer replies, benchmark critiques and Ask HN war stories before recommending a library or service.
+2. **Expand comments with `[x]`; bookmarks persist (`saved.md`).** In any editor (Obsidian, Vim, VS Code, Zed), change `- [ ] 展开社区高赞长评 #hn-{id}` to `[x]`. pressrun fetches curated community comments inline and saves the story to `saved.md`. Unchecking in `today.md` only folds the comments; unchecking in `saved.md` removes the bookmark. Both files are regenerated: only these checkboxes are read back, so keep your own notes in another file.
+3. **A field-report check for coding agents (`pressrun mcp`).** Two focused MCP tools let Claude Code, Cursor or Codex see what HN commenters said about a library or service before recommending it. Every quoted passage names the subject and links to its comment.
 
 ## Installation
 
@@ -17,7 +17,7 @@ A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v0.4.3
+VERSION=v0.5.0
 TARGET=aarch64-apple-darwin   # pick your platform
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -29,7 +29,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.3
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.0
 ```
 
 ## Quick start
@@ -37,7 +37,8 @@ cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.4.3
 ```bash
 pressrun sync --backfill-days 30 --with-radar   # seed 30 days of archives + Show HN / Daily Papers radar
 pressrun status                                 # daemon, archive coverage and upstream poll state
-pressrun audit "rust/tokio" --days 90           # field reports for a library (slugs, URLs, CJK)
+pressrun audit "rust/tokio" --days 90           # HN comments that name a library (slug or URL works)
+pressrun audit "uv python"                      # ambiguous name? add a qualifier
 pressrun radar --kind show --days 14            # recent Show HN launches
 ```
 
@@ -61,7 +62,7 @@ Start from [`config.example.toml`](config.example.toml). A leading `~/` is expan
 briefings_dir = "~/Obsidian/MyVault/Briefings"
 ```
 
-Check boxes in Obsidian as usual. The `--watch` daemon picks up each save within a second.
+Check boxes in `today.md` or `saved.md` as usual. The `--watch` daemon picks up each save within a second. Files in `archive/` are read-only copies: a later sync may rewrite them.
 
 ## macOS launchd daemon
 
@@ -81,7 +82,7 @@ Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefi
 |---|---|---|
 | `sync` | Sync bilingual digests and write `today.md` + `archive/` | `--date`, `--backfill-days N`, `--with-radar`, `--force`, `--watch`, `--interval-secs` (≥ 900) |
 | `reconcile` | Apply checkbox edits once (`today.md` by default; `saved.md` syncs bookmarks only) | `--file`, `--date` |
-| `audit <subject>` | Skeptic report for a library, service, domain, repo slug, URL or CVE | `--days` (180), `--offline` |
+| `audit <subject>` | Quotes from HN comments that name a library, service, domain, repo slug, URL or CVE | `--days` (180), `--offline` |
 | `radar` | Recent Show HN, ratioed threads and Daily Papers | `--topic`, `--kind all\|show\|papers\|ratioed`, `--days` (14), `--offline` |
 | `status` (`doctor`) | Daemon, store, workspace and log diagnostics | `--json` |
 | `prune` | Delete unbookmarked stories, papers, Algolia cache and `archive/*.md` files older than N days | `--keep-days` (90, minimum 7) |
@@ -100,7 +101,7 @@ Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefi
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE), `days` (integer, default 180, 1–3650) | Top HN threads with summaries, curated comments, 2nd-level rebuttals and related papers; falls back to HN Algolia when the local archive has no match |
+| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE; further words narrow an ambiguous name, e.g. `neon postgres`), `days` (integer, default 180, 1–3650) | Up to 6 quotes from HN comments that name the subject (local archive + one HN Algolia comment search, cached for an hour), archived stories whose title or domain names it, and related papers. States when a source was unavailable |
 | `hn_recent_radar` | `topic` (string, optional), `kind` (`all` · `show` · `papers` · `ratioed`, default `all`), `days` (integer, default 14, 1–365) | Recent Show HN launches, ratioed threads and Daily Papers (open-source repos first) |
 
 Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand.
@@ -108,6 +109,8 @@ Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`
 ## Design
 
 - **Synchronous and small.** No async runtime and no SDKs: `rusqlite` (bundled SQLite with an FTS5 trigram index), pooled `ureq`, `notify` and `clap`. 11 direct dependencies, one self-contained binary.
+- **A complete archive.** Each sync also fetches closed days it missed within the past week, and fetches every day once more when its scores are final.
+- **Focus means the headline.** `focus_keywords` and `fold_keywords` match story titles, not summaries; `focus_domains` match the link's domain.
 - **Built for `launchd`.** A `flock` single-instance lock, a WAL checkpoint on `SIGTERM` / `SIGINT`, `O_APPEND`-safe log rotation, a 24-hour carryover after `00:00 UTC`, and exponential backoff after Wi-Fi wake.
 
 ## Development
@@ -122,4 +125,4 @@ See [`AGENTS.md`](AGENTS.md) for architecture rules and contribution conventions
 
 ## Attribution and license
 
-Digest summaries and comment translations come from [Zeli](https://zeli.app/docs); long-tail stories and 2nd-level replies come from the [Hacker News Algolia API](https://hn.algolia.com/api). Released under the [MIT License](LICENSE).
+Digest summaries and comment translations come from [Zeli](https://zeli.app/docs); HN-wide comment search comes from the [Hacker News Algolia API](https://hn.algolia.com/api). Released under the [MIT License](LICENSE).

@@ -1,78 +1,23 @@
-use std::sync::OnceLock;
-use std::thread;
-use std::time::Duration;
-
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::client::read_bounded_utf8_body;
-use crate::config::AppConfig;
 use crate::error::{PressrunError, Result};
-use crate::parser::extract_hn_id_from_url;
 
 const MAX_ALGOLIA_BODY_BYTES: u64 = 8 * 1024 * 1024;
-static FALLBACK_ALGOLIA_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+/// Comments requested per search. Algolia orders them by its own ranking, so the pool is much wider
+/// than a report and `audit` ranks it locally.
+const COMMENT_POOL: usize = 200;
 
-fn default_pooled_algolia_agent(timeout_ms: u64) -> &'static ureq::Agent {
-    FALLBACK_ALGOLIA_AGENT.get_or_init(|| {
-        let ms = timeout_ms.max(500);
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(ms))
-            .timeout_read(Duration::from_millis(ms))
-            .timeout(Duration::from_millis(ms.saturating_add(400)))
-            .build()
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RebuttalReply {
-    pub comment_id: i64,
-    pub author: String,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlgoliaStoryHit {
-    pub id: i64,
-    pub title: String,
-    pub url: Option<String>,
-    pub points: i64,
-    pub num_comments: i64,
-    pub created_date: String,
-    #[serde(default)]
-    pub created_ts: Option<i64>,
-    pub top_comments: Vec<AlgoliaCommentSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlgoliaCommentSummary {
-    pub id: i64,
-    pub author: String,
-    pub text: String,
-    pub top_reply: Option<RebuttalReply>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlgoliaCommentHit {
+/// One HN comment returned by the Algolia comment full-text search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentHit {
     pub comment_id: i64,
     pub story_id: i64,
     pub story_title: String,
-    pub story_url: Option<String>,
     pub author: String,
     pub created_date: String,
     pub text: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlgoliaLongTailBundle {
-    pub stories: Vec<AlgoliaStoryHit>,
-    pub field_comments: Vec<AlgoliaCommentHit>,
-}
-
-impl AlgoliaLongTailBundle {
-    pub fn is_empty(&self) -> bool {
-        self.stories.is_empty() && self.field_comments.is_empty()
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,17 +31,9 @@ struct SearchHitRaw {
     #[serde(rename = "objectID")]
     object_id: String,
     #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    points: Option<i64>,
-    #[serde(default)]
-    num_comments: Option<i64>,
+    created_at_i: Option<i64>,
     #[serde(default)]
     created_at: Option<String>,
-    #[serde(default)]
-    created_at_i: Option<i64>,
     #[serde(default)]
     author: Option<String>,
     #[serde(default)]
@@ -105,30 +42,6 @@ struct SearchHitRaw {
     story_id: Option<i64>,
     #[serde(default)]
     story_title: Option<String>,
-    #[serde(default)]
-    story_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ItemNode {
-    id: i64,
-    #[serde(default)]
-    author: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    children: Vec<ItemNode>,
-}
-
-pub fn first_comment_id_in_markdown(comments_md: &str) -> Option<i64> {
-    for line in comments_md.lines() {
-        if line.starts_with("**[") && line.contains("item?id=") {
-            if let Some(id) = extract_hn_id_from_url(line) {
-                return Some(id);
-            }
-        }
-    }
-    None
 }
 
 /// Flattens comment text onto one Markdown line and truncates it to `max_chars` without leaving an
@@ -151,16 +64,7 @@ pub fn compact_inline_markdown(text: &str, max_chars: usize) -> String {
     head
 }
 
-pub fn format_rebuttal_markdown_line(r: &RebuttalReply) -> String {
-    let reb_url = format!("https://news.ycombinator.com/item?id={}", r.comment_id);
-    let compact_body = compact_inline_markdown(&r.body, 280);
-    format!(
-        "> ↳ **[二楼回应/补充 · {}]({reb_url})**：{}",
-        r.author, compact_body
-    )
-}
-
-/// Splices a cached 2nd-level rebuttal line directly beneath the first `**[author](url)**` comment block.
+/// Splices a 2nd-level reply cached by pressrun < 0.5 directly beneath the first `**[author](url)**` comment block.
 pub fn splice_rebuttal_line_under_first_comment(c_md: &str, reb_md: Option<&str>) -> String {
     let Some(r_line) = reb_md.filter(|s| !s.is_empty()) else {
         return c_md.to_string();
@@ -173,232 +77,56 @@ pub fn splice_rebuttal_line_under_first_comment(c_md: &str, reb_md: Option<&str>
     }
 }
 
-pub fn fetch_top_comment_rebuttal(cfg: &AppConfig, comment_id: i64) -> Option<RebuttalReply> {
-    fetch_top_comment_rebuttal_with_agent(cfg, None, comment_id)
-}
-
-pub fn fetch_top_comment_rebuttal_with_agent(
-    cfg: &AppConfig,
-    shared_agent: Option<&ureq::Agent>,
-    comment_id: i64,
-) -> Option<RebuttalReply> {
-    if !cfg.algolia_fallback {
-        return None;
-    }
-    let agent =
-        shared_agent.unwrap_or_else(|| default_pooled_algolia_agent(cfg.mcp_hydration_timeout_ms));
+/// Runs one HN comment full-text search (`tags=comment`, typo tolerance off) over the last `days`.
+/// `query` may use Algolia's advanced syntax (`"exact phrase" other words`).
+pub fn search_comments(
+    agent: &ureq::Agent,
+    algolia_base_url: &str,
+    user_agent: &str,
+    query: &str,
+    days: u32,
+) -> Result<Vec<CommentHit>> {
+    let cutoff_ts = Utc::now().timestamp() - i64::from(days) * 86_400;
     let url = format!(
-        "{}/api/v1/items/{comment_id}",
-        cfg.algolia_base_url.trim_end_matches('/')
+        "{}/api/v1/search?query={}&tags=comment&advancedSyntax=true&typoTolerance=false\
+         &numericFilters=created_at_i%3E{cutoff_ts}&hitsPerPage={COMMENT_POOL}\
+         &attributesToHighlight=%5B%5D",
+        algolia_base_url.trim_end_matches('/'),
+        percent_encode_query(query.trim()),
     );
-    let node: ItemNode = fetch_algolia_json(agent, &url, &cfg.user_agent).ok()?;
-    pick_first_substantive_reply(&node.children)
-}
+    let resp: SearchResponse = fetch_algolia_json(agent, &url, user_agent)?;
 
-pub fn fetch_algolia_long_tail(
-    cfg: &AppConfig,
-    subject: &str,
-    days: u32,
-    limit: usize,
-) -> Result<Vec<AlgoliaStoryHit>> {
-    fetch_algolia_long_tail_with_agent(cfg, None, subject, days, limit)
-}
-
-pub fn fetch_algolia_long_tail_with_agent(
-    cfg: &AppConfig,
-    shared_agent: Option<&ureq::Agent>,
-    subject: &str,
-    days: u32,
-    limit: usize,
-) -> Result<Vec<AlgoliaStoryHit>> {
-    let agent =
-        shared_agent.unwrap_or_else(|| default_pooled_algolia_agent(cfg.mcp_hydration_timeout_ms));
-    let cutoff_ts = (Utc::now() - chrono::Duration::days(i64::from(days))).timestamp();
-    let encoded_q = percent_encode_query(subject.trim());
-    let search_url = format!(
-        "{}/api/v1/search?query={encoded_q}&tags=story&numericFilters=created_at_i>{cutoff_ts}&hitsPerPage={limit}",
-        cfg.algolia_base_url.trim_end_matches('/')
-    );
-
-    let resp: SearchResponse = fetch_algolia_json(agent, &search_url, &cfg.user_agent)?;
-
-    let raw_hits: Vec<SearchHitRaw> = resp.hits.into_iter().take(limit).collect();
-    if raw_hits.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let base = cfg.algolia_base_url.trim_end_matches('/').to_string();
-    let ua = cfg.user_agent.clone();
-
-    let item_trees: Vec<Option<ItemNode>> = thread::scope(|s| {
-        let handles: Vec<_> = raw_hits
-            .iter()
-            .map(|h| {
-                let item_url = format!("{base}/api/v1/items/{}", h.object_id);
-                let ua_ref = &ua;
-                s.spawn(move || fetch_algolia_json::<ItemNode>(agent, &item_url, ua_ref).ok())
+    Ok(resp
+        .hits
+        .into_iter()
+        .filter_map(|hit| {
+            let comment_id = hit.object_id.parse::<i64>().ok()?;
+            let text = strip_hn_html(hit.comment_text.as_deref()?);
+            let story_id = hit.story_id.unwrap_or(comment_id);
+            let created_date = hit
+                .created_at
+                .as_deref()
+                .and_then(|s| s.get(0..10))
+                .map(ToString::to_string)
+                .or_else(|| {
+                    hit.created_at_i
+                        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            Some(CommentHit {
+                comment_id,
+                story_id,
+                story_title: hit
+                    .story_title
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("HN Thread #{story_id}")),
+                author: hit.author.unwrap_or_else(|| "hn_user".to_string()),
+                created_date,
+                text,
             })
-            .collect();
-        handles
-            .into_iter()
-            .map(|jh| jh.join().ok().flatten())
-            .collect()
-    });
-
-    let mut out = Vec::with_capacity(raw_hits.len());
-    for (hit, tree_opt) in raw_hits.into_iter().zip(item_trees) {
-        let Ok(id) = hit.object_id.parse::<i64>() else {
-            continue;
-        };
-        let Some(title) = hit.title.filter(|t| !t.trim().is_empty()) else {
-            continue;
-        };
-        let created_date = hit
-            .created_at
-            .as_deref()
-            .and_then(|s| s.get(0..10))
-            .map(ToString::to_string)
-            .or_else(|| {
-                hit.created_at_i
-                    .and_then(|ts| DateTime::from_timestamp(ts, 0))
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-            })
-            .unwrap_or_else(|| "unknown".to_string());
-
-        let mut top_comments = Vec::new();
-        if let Some(tree) = tree_opt {
-            for child in tree.children.iter().take(3) {
-                if let (Some(author), Some(raw_html)) = (&child.author, &child.text) {
-                    let clean = strip_hn_html(raw_html);
-                    if !clean.is_empty() {
-                        top_comments.push(AlgoliaCommentSummary {
-                            id: child.id,
-                            author: author.clone(),
-                            text: clean,
-                            top_reply: pick_first_substantive_reply(&child.children),
-                        });
-                    }
-                }
-            }
-        }
-
-        out.push(AlgoliaStoryHit {
-            id,
-            title,
-            url: hit.url.filter(|u| !u.is_empty()),
-            points: hit.points.unwrap_or(0),
-            num_comments: hit.num_comments.unwrap_or(0),
-            created_date,
-            created_ts: hit.created_at_i,
-            top_comments,
-        });
-    }
-
-    Ok(out)
-}
-
-pub fn fetch_algolia_comment_mentions(
-    cfg: &AppConfig,
-    shared_agent: Option<&ureq::Agent>,
-    subject: &str,
-    days: u32,
-    limit: usize,
-) -> Result<Vec<AlgoliaCommentHit>> {
-    let agent =
-        shared_agent.unwrap_or_else(|| default_pooled_algolia_agent(cfg.mcp_hydration_timeout_ms));
-    let cutoff_ts = (Utc::now() - chrono::Duration::days(i64::from(days))).timestamp();
-    let encoded_q = percent_encode_query(subject.trim());
-    let comment_url = format!(
-        "{}/api/v1/search?query={encoded_q}&tags=comment&numericFilters=created_at_i>{cutoff_ts}&hitsPerPage={}",
-        cfg.algolia_base_url.trim_end_matches('/'),
-        limit.saturating_mul(2).max(4)
-    );
-
-    let resp: SearchResponse = fetch_algolia_json(agent, &comment_url, &cfg.user_agent)?;
-
-    let mut out = Vec::new();
-    for hit in resp.hits {
-        if out.len() >= limit {
-            break;
-        }
-        let Ok(comment_id) = hit.object_id.parse::<i64>() else {
-            continue;
-        };
-        let Some(raw_comment) = hit.comment_text.as_deref() else {
-            continue;
-        };
-        let clean_text = strip_hn_html(raw_comment);
-        if clean_text.chars().count() < 20 {
-            continue;
-        }
-        let story_id = hit.story_id.unwrap_or(comment_id);
-        let story_title = hit
-            .story_title
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("HN Thread #{story_id}"));
-        let author = hit.author.unwrap_or_else(|| "hn_user".to_string());
-        let created_date = hit
-            .created_at
-            .as_deref()
-            .and_then(|s| s.get(0..10))
-            .map(ToString::to_string)
-            .or_else(|| {
-                hit.created_at_i
-                    .and_then(|ts| DateTime::from_timestamp(ts, 0))
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-            })
-            .unwrap_or_else(|| "unknown".to_string());
-
-        out.push(AlgoliaCommentHit {
-            comment_id,
-            story_id,
-            story_title,
-            story_url: hit.story_url.filter(|u| !u.is_empty()),
-            author,
-            created_date,
-            text: clean_text,
-        });
-    }
-    Ok(out)
-}
-
-pub fn fetch_algolia_long_tail_bundle(
-    cfg: &AppConfig,
-    shared_agent: Option<&ureq::Agent>,
-    subject: &str,
-    days: u32,
-    limit: usize,
-) -> Result<AlgoliaLongTailBundle> {
-    let stories = fetch_algolia_long_tail_with_agent(cfg, shared_agent, subject, days, limit)?;
-    let field_comments = if stories.is_empty() {
-        fetch_algolia_comment_mentions(cfg, shared_agent, subject, days, limit).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Ok(AlgoliaLongTailBundle {
-        stories,
-        field_comments,
-    })
-}
-
-fn pick_first_substantive_reply(children: &[ItemNode]) -> Option<RebuttalReply> {
-    for child in children {
-        let Some(ref author) = child.author else {
-            continue;
-        };
-        let Some(ref raw_text) = child.text else {
-            continue;
-        };
-        let clean = strip_hn_html(raw_text);
-        if clean.chars().count() >= 12 {
-            return Some(RebuttalReply {
-                comment_id: child.id,
-                author: author.clone(),
-                body: clean,
-            });
-        }
-    }
-    None
+        })
+        .collect())
 }
 
 fn fetch_algolia_json<T: for<'de> Deserialize<'de>>(
