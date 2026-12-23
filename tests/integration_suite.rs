@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -14,6 +14,7 @@ use tempfile::TempDir;
 use tiny_http::{Header, Response, Server, StatusCode};
 
 use pressrun::algolia::strip_hn_html;
+use pressrun::audit::{build_skeptic_audit_report, normalize_audit_subject};
 use pressrun::briefing::{
     atomic_write_if_changed, ensure_buckets_pinned, ingest_briefing_checkboxes_only,
     load_morning_carryover, reconcile_briefing_file, reconcile_saved_bookmarks_file,
@@ -28,7 +29,7 @@ use pressrun::daemon::{
 };
 use pressrun::db::{is_story_mature, HydrationState, Store};
 use pressrun::launchd::{render_launchd_plist, LaunchdSpec};
-use pressrun::mcp::{build_skeptic_audit_report, read_next_rpc_frame, serve_mcp_stdio};
+use pressrun::mcp::{read_next_rpc_frame, serve_mcp_stdio};
 use pressrun::parser::{
     extract_markdown_links, parse_daily_papers_json, parse_digest_md, parse_hn_content_json,
     parse_story_md, DigestEntry,
@@ -48,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/0.4.3 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/0.5.0 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -420,17 +421,8 @@ fn handles_404_backoff_etag_304_and_spoofed_ua_rejection() {
 #[test]
 fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
     let story_fixture = fixture_str("story_external_50646108.md");
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
-
-    let handle = thread::spawn(move || {
-        if let Ok(req) = server.recv() {
-            let _ = req.respond(Response::from_string(story_fixture));
-        }
-    });
-
     let tmp = TempDir::new().unwrap();
-    let cfg = test_config(&tmp, &addr);
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
     let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let today = Utc::now().format("%Y-%m-%d").to_string();
@@ -454,6 +446,9 @@ fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
             now_ts,
         )
         .unwrap();
+    // Hydrated earlier through a `today.md` checkbox; `audit` itself never fetches Zeli pages.
+    let detail = parse_story_md(&story_fixture).unwrap();
+    store.apply_story_detail(&detail, None, 36, now_ts).unwrap();
     let papers = parse_daily_papers_json(&fixture_str("daily_papers_zh.json")).unwrap();
     store.ingest_papers(&today, &papers, now_ts).unwrap();
 
@@ -461,7 +456,7 @@ fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "hn_skeptic_audit", "arguments": { "subject": "scottaaronson", "days": 30 } } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "hn_skeptic_audit", "arguments": { "subject": "吹哨人", "days": 30 } } }),
         json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "hn_recent_radar", "arguments": { "kind": "papers", "days": 365 } } }),
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "hn_skeptic_audit", "arguments": { "subject": "nonexistent-phantom-lib-xyz", "days": 30 } } }),
     ];
@@ -498,7 +493,7 @@ fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
     assert!(lines[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("nickysielicki"));
+        .contains("## 点名评论"));
     assert!(lines[3]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
@@ -507,8 +502,6 @@ fn stdio_mcp_jsonrpc_handshake_and_tools_roundtrip() {
         .as_str()
         .unwrap()
         .contains("零匹配"));
-
-    handle.join().unwrap();
 }
 
 #[test]
@@ -760,50 +753,10 @@ fn fsevents_vim_atomic_rename_events_and_short_token_recency_ordering() {
 }
 
 #[test]
-fn mcp_content_length_header_framing_and_parallel_hydration_latency() {
-    let story_fixture = fixture_str("story_external_50646108.md");
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
-
-    let handle = thread::spawn(move || {
-        let mut workers = Vec::new();
-        for _ in 0..3 {
-            if let Ok(req) = server.recv() {
-                let body = story_fixture.clone();
-                workers.push(thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(250));
-                    let _ = req.respond(Response::from_string(body));
-                }));
-            }
-        }
-        for w in workers {
-            let _ = w.join();
-        }
-    });
-
+fn mcp_content_length_header_framing_roundtrip() {
     let tmp = TempDir::new().unwrap();
-    let cfg = test_config(&tmp, &addr);
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
     let store = Store::open(&cfg.db_path()).unwrap();
-    let client = ZeliClient::new(&cfg).unwrap();
-    let today = Utc::now().format("%Y-%m-%d").to_string();
-    let now_ts = Utc::now().timestamp();
-
-    let entries: Vec<DigestEntry> = (0..3)
-        .map(|i| DigestEntry {
-            id: 700_000 + i,
-            rank: (i + 1) as u32,
-            title: format!("ParallelLib 并发测试报告 #{i}"),
-            score: 100,
-            comments_count: 80,
-            orig_url: Some("https://parallellib.dev".into()),
-            orig_domain: Some("parallellib.dev".into()),
-            summary: "测试并发水合延迟。".into(),
-        })
-        .collect();
-    store
-        .ingest_digest_entries(&today, "zh", &entries, 1, now_ts)
-        .unwrap();
-
     let req_json = json!({
         "jsonrpc": "2.0",
         "id": 42,
@@ -816,22 +769,14 @@ fn mcp_content_length_header_framing_and_parallel_hydration_latency() {
     .to_string();
     let framed_input = format!("Content-Length: {}\r\n\r\n{}", req_json.len(), req_json);
     let mut out_buf: Vec<u8> = Vec::new();
-
-    let start = Instant::now();
     serve_mcp_stdio(
         Cursor::new(framed_input.into_bytes()),
         &mut out_buf,
         &store,
-        Some(&client),
+        None,
         &cfg,
     )
     .unwrap();
-    let elapsed = start.elapsed();
-
-    assert!(
-        elapsed < Duration::from_millis(680),
-        "3×250ms endpoints should run concurrently in <680ms, took {elapsed:?}"
-    );
 
     let out_str = String::from_utf8(out_buf).unwrap();
     assert!(
@@ -841,117 +786,6 @@ fn mcp_content_length_header_framing_and_parallel_hydration_latency() {
     let (_, body_part) = out_str.split_once("\r\n\r\n").unwrap();
     let parsed: Value = serde_json::from_str(body_part).unwrap();
     assert_eq!(parsed["id"], 42);
-
-    handle.join().unwrap();
-}
-
-#[test]
-fn algolia_long_tail_fallback_and_second_level_rebuttal_enrichment() {
-    let story_fixture = fixture_str("story_external_50646108.md");
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
-
-    let handle = thread::spawn(move || {
-        for _ in 0..4 {
-            let Ok(req) = server.recv() else { break };
-            let url = req.url().to_string();
-            if url == "/zh/story/50646108.md" {
-                let _ = req.respond(Response::from_string(story_fixture.clone()));
-            } else if url == "/api/v1/items/50651547" {
-                let payload = json!({
-                    "id": 50651547,
-                    "author": "nickysielicki",
-                    "text": "Top comment",
-                    "children": [{
-                        "id": 50652001,
-                        "author": "maintainer_alice",
-                        "text": "<p>Clarification from the paper authors: our benchmark controlled for token budget &amp; seed variance.</p>",
-                        "children": []
-                    }]
-                });
-                let _ = req.respond(Response::from_string(payload.to_string()));
-            } else if url.starts_with("/api/v1/search?query=niche-crate-xyz&tags=story") {
-                let payload = json!({
-                    "hits": [{
-                        "objectID": "49000123",
-                        "title": "Show HN: niche-crate-xyz – zero-copy S3 framing",
-                        "url": "https://github.com/example/niche-crate-xyz",
-                        "points": 19,
-                        "num_comments": 7,
-                        "created_at": "2026-11-20T10:00:00Z"
-                    }]
-                });
-                let _ = req.respond(Response::from_string(payload.to_string()));
-            } else if url == "/api/v1/items/49000123" {
-                let payload = json!({
-                    "id": 49000123,
-                    "children": [{
-                        "id": 49000200,
-                        "author": "prod_user",
-                        "text": "<p>Watch out for 64KiB chunk boundary panics on v0.1.</p>",
-                        "children": [{
-                            "id": 49000205,
-                            "author": "crate_author",
-                            "text": "<p>Fixed in v0.1.2 with property tests!</p>",
-                            "children": []
-                        }]
-                    }]
-                });
-                let _ = req.respond(Response::from_string(payload.to_string()));
-            } else {
-                let _ = req.respond(Response::empty(StatusCode(404)));
-            }
-        }
-    });
-
-    let tmp = TempDir::new().unwrap();
-    let mut cfg = test_config(&tmp, &addr);
-    cfg.algolia_fallback = true;
-    let store = Store::open(&cfg.db_path()).unwrap();
-    let client = ZeliClient::new(&cfg).unwrap();
-    let today = Utc::now().format("%Y-%m-%d").to_string();
-    let now_ts = Utc::now().timestamp();
-
-    store
-        .ingest_digest_entries(
-            &today,
-            "zh",
-            &[DigestEntry {
-                id: 50646108,
-                rank: 1,
-                title: "OpenAI与Anthropic证明ω=9/4".into(),
-                score: 1718,
-                comments_count: 1555,
-                orig_url: Some("https://scottaaronson.blog/?p=10379".into()),
-                orig_domain: Some("scottaaronson.blog".into()),
-                summary: "矩阵乘法指数与复杂性下界讨论。".into(),
-            }],
-            1,
-            now_ts,
-        )
-        .unwrap();
-
-    let report_rebuttal =
-        build_skeptic_audit_report(&store, Some(&client), &cfg, "scottaaronson", 30).unwrap();
-    assert!(report_rebuttal.contains("二楼回应/补充 · maintainer_alice"));
-    assert!(report_rebuttal.contains("token budget & seed variance"));
-
-    // Second call in `--offline` mode (`client = None`) MUST still render the SQLite-cached rebuttal!
-    let report_rebuttal_offline =
-        build_skeptic_audit_report(&store, None, &cfg, "scottaaronson", 30).unwrap();
-    assert!(
-        report_rebuttal_offline.contains("二楼回应/补充 · maintainer_alice"),
-        "2nd-level rebuttal must persist in SQLite for offline & zero-RTT reuse"
-    );
-
-    let report_longtail =
-        build_skeptic_audit_report(&store, Some(&client), &cfg, "niche-crate-xyz", 30).unwrap();
-    assert!(report_longtail.contains("HN Algolia"));
-    assert!(report_longtail.contains("niche-crate-xyz"));
-    assert!(report_longtail.contains("prod_user"));
-    assert!(report_longtail.contains("二楼回应 · crate_author"));
-
-    handle.join().unwrap();
 }
 
 // ============================================================================
@@ -1265,30 +1099,25 @@ fn b8_c2_algolia_anchor_entities_comment_mentions_and_offline_cache() {
     );
     assert!(cleaned.contains('’') && cleaned.contains('—'));
 
-    // 2. Zero `tags=story` hits automatically triggers `tags=comment` (`Ask HN` comment postmortems)
-    // and caches the bundle in SQLite for `--offline` replay!
+    // 2. One `tags=comment` request; the result is cached in SQLite for `--offline` replay.
     let server = Server::http("127.0.0.1:0").unwrap();
     let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
 
     let handle = thread::spawn(move || {
-        for _ in 0..2 {
-            let Ok(req) = server.recv() else { break };
-            let url = req.url().to_string();
-            if url.contains("tags=story") {
-                let _ = req.respond(Response::from_string(json!({ "hits": [] }).to_string()));
-            } else if url.contains("tags=comment") {
-                let payload = json!({
-                    "hits": [{
-                        "objectID": "50111222",
-                        "author": "storage_sre",
-                        "story_id": 50111000,
-                        "story_title": "Ask HN: Which Rust crate burned you in production?",
-                        "created_at": "2026-11-22T08:00:00Z",
-                        "comment_text": "<p>obscure-pool-rs deadlocked under idle TCP keepalive drops; see <a href=\"https://example.org/full/postmortem/report\">https://example.org/full/pos...</a></p>"
-                    }]
-                });
-                let _ = req.respond(Response::from_string(payload.to_string()));
-            }
+        let Ok(req) = server.recv() else { return };
+        let url = req.url().to_string();
+        if url.contains("tags=comment") {
+            let payload = json!({
+                "hits": [{
+                    "objectID": "50111222",
+                    "author": "storage_sre",
+                    "story_id": 50111000,
+                    "story_title": "Ask HN: Which Rust crate burned you in production?",
+                    "created_at": "2026-11-22T08:00:00Z",
+                    "comment_text": "<p>obscure-pool-rs deadlocked under idle TCP keepalive drops; see <a href=\"https://example.org/full/postmortem/report\">https://example.org/full/pos...</a></p>"
+                }]
+            });
+            let _ = req.respond(Response::from_string(payload.to_string()));
         }
     });
 
@@ -1522,88 +1351,6 @@ fn r1_fts5_trigram_search_retains_newest_matches_beyond_120_older_rows() {
         hits[0].story.id, 990_001,
         "FTS5 query must order by recency/BM25 before LIMIT so recent postmortems are never truncated by >120 older rows"
     );
-}
-
-#[test]
-fn r2_algolia_repeat_and_offline_queries_never_fabricate_zeli_urls_or_drop_multi_rebuttals() {
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
-
-    let handle = thread::spawn(move || {
-        for _ in 0..2 {
-            let Ok(req) = server.recv() else { break };
-            let url = req.url().to_string();
-            if url.contains("tags=story") {
-                let payload = json!({
-                    "hits": [{
-                        "objectID": "48000111",
-                        "title": "Show HN: niche-multi-reb – deterministic WAL",
-                        "url": "https://github.com/example/niche-multi-reb",
-                        "points": 28,
-                        "num_comments": 9,
-                        "created_at": "2026-11-21T12:00:00Z"
-                    }]
-                });
-                let _ = req.respond(Response::from_string(payload.to_string()));
-            } else if url == "/api/v1/items/48000111" {
-                let payload = json!({
-                    "id": 48000111,
-                    "children": [
-                        {
-                            "id": 48000201,
-                            "author": "reviewer_a",
-                            "text": "<p>First critique about CRC32 framing.</p>",
-                            "children": [{
-                                "id": 48000202,
-                                "author": "reply_one_author",
-                                "text": "<p>Switched to CRC32C hardware intrinsics in v0.2!</p>",
-                                "children": []
-                            }]
-                        },
-                        {
-                            "id": 48000301,
-                            "author": "reviewer_b",
-                            "text": "<p>Second critique about mmap page faults.</p>",
-                            "children": [{
-                                "id": 48000302,
-                                "author": "reply_two_author",
-                                "text": "<p>Added pread fallback flag --no-mmap for network mounts.</p>",
-                                "children": []
-                            }]
-                        }
-                    ]
-                });
-                let _ = req.respond(Response::from_string(payload.to_string()));
-            }
-        }
-    });
-
-    let tmp = TempDir::new().unwrap();
-    let mut cfg = test_config(&tmp, &addr);
-    cfg.algolia_fallback = true;
-    let store = Store::open(&cfg.db_path()).unwrap();
-    let client = ZeliClient::new(&cfg).unwrap();
-
-    let first_report =
-        build_skeptic_audit_report(&store, Some(&client), &cfg, "niche-multi-reb", 60).unwrap();
-    handle.join().unwrap();
-
-    // Second call (online within 1h cache TTL) and third call (`--offline`) must NOT hit `stories_fts`,
-    // must NOT fabricate `/zh/story/48000111`, and must preserve BOTH `reply_one_author` and `reply_two_author`!
-    let second_report =
-        build_skeptic_audit_report(&store, Some(&client), &cfg, "niche-multi-reb", 60).unwrap();
-    let offline_report =
-        build_skeptic_audit_report(&store, None, &cfg, "niche-multi-reb", 60).unwrap();
-
-    for rep in [&first_report, &second_report, &offline_report] {
-        assert!(
-            !rep.contains("/zh/story/48000111"),
-            "Must never fabricate 404 Zeli mirror URLs for Algolia-only hits: {rep}"
-        );
-        assert!(rep.contains("Hacker News Algolia API"));
-        assert!(rep.contains("reply_one_author"));
-        assert!(rep.contains("reply_two_author"));
-    }
 }
 
 #[test]
@@ -2193,11 +1940,15 @@ fn v041_saved_ledger_embeds_collapsed_comments_and_rebuttal() {
     let detail = parse_story_md(&fixture_str("story_external_50646108.md")).unwrap();
     assert!(detail.comments_md.is_some());
     store.apply_story_detail(&detail, None, 36, now_ts).unwrap();
-    store
-        .save_story_rebuttal(
-            detail.id,
-            Some("> ↳ **[二楼回应/补充 · bob](https://news.ycombinator.com/item?id=1)**：反驳内容"),
-            now_ts,
+    // Databases written by pressrun < 0.5 may hold a cached 2nd-level reply; it must keep rendering.
+    rusqlite::Connection::open(cfg.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE stories SET top_rebuttal_md = ?1 WHERE id = ?2",
+            rusqlite::params![
+                "> ↳ **[二楼回应/补充 · bob](https://news.ycombinator.com/item?id=1)**：反驳内容",
+                detail.id
+            ],
         )
         .unwrap();
     store.set_bookmarked(detail.id, true).unwrap();
@@ -2384,7 +2135,6 @@ fn v041_sql_pushdown_for_short_tokens_radar_filters_and_papers() {
 
 #[test]
 fn v041_url_subjects_normalize_to_searchable_keys() {
-    use pressrun::mcp::normalize_audit_subject;
     assert_eq!(
         normalize_audit_subject("https://github.com/Tokio-RS/Tokio.git"),
         "github.com/tokio-rs/tokio"
@@ -2868,23 +2618,20 @@ fn v042_ascii_word_boundaries_reject_in_word_hits_and_unblock_algolia() {
     assert_eq!(zed.len(), 1);
     assert_eq!(zed[0].story.id, 981_003);
 
-    // With in-word hits gone, `audit uv` reaches the Algolia fallback instead of returning noise.
-    let (addr, handle) = spawn_route_server(vec![
-        (
-            "/api/v1/search?query=uv&tags=story".into(),
-            json!({"hits": [{"objectID": "49100001", "title": "uv: Python packaging in Rust", "url": "https://github.com/astral-sh/uv", "points": 900, "num_comments": 400, "created_at": "2026-11-20T10:00:00Z"}]}).to_string(),
-        ),
-        (
-            "/api/v1/items/49100001".into(),
-            json!({"id": 49100001, "children": [{"id": 49100002, "author": "pyuser", "text": "<p>Lockfile resolution is fast but `uv pip` differs from pip.</p>", "children": []}]}).to_string(),
-        ),
-    ]);
+    // The same boundaries apply to HN comments: "uv" inside "Vesuvius" is not a mention.
+    let long = "and that is a long enough comment to be considered a real opinion by the report.";
+    let (addr, handle) = spawn_route_server(vec![(
+        "/api/v1/search?query=%22uv%22&tags=comment".into(),
+        json!({"hits": [
+            {"objectID": "1", "author": "volcano", "story_id": 10, "story_title": "Pompeii", "created_at": "2026-11-20T10:00:00Z", "comment_text": format!("Vesuvius was slow to crash, {long}")},
+            {"objectID": "2", "author": "pyuser", "story_id": 11, "story_title": "Python packaging", "created_at": "2026-11-20T10:00:00Z", "comment_text": format!("We migrated to uv in production, {long}")},
+        ]}).to_string(),
+    )]);
     let mut cfg_alg = test_config(&tmp, &addr);
     cfg_alg.algolia_fallback = true;
     let client = ZeliClient::new(&cfg_alg).unwrap();
     let report = build_skeptic_audit_report(&store, Some(&client), &cfg_alg, "uv", 30).unwrap();
-    assert!(report.contains("HN 长尾社区审视报告"), "{report}");
-    assert!(report.contains("uv: Python packaging in Rust"), "{report}");
+    assert!(report.contains("pyuser"), "{report}");
     assert!(!report.contains("Vesuvius"), "{report}");
     drop(client);
     handle.join().unwrap();
@@ -3068,50 +2815,6 @@ fn v042_truncation_orphan_headers_quoted_fences_inline_backticks_single_ellipsis
     );
     assert_eq!(flat.matches('`').count() % 2, 0, "{flat}");
     assert!(flat.ends_with('…'));
-
-    // Over-budget skeptic reports carry exactly one ellipsis before the budget notice.
-    let tmp = TempDir::new().unwrap();
-    let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let store = Store::open(&cfg.db_path()).unwrap();
-    let long_summary = "延迟抖动与生产事故复盘。".repeat(200);
-    for i in 0..3 {
-        store
-            .ingest_digest_entries(
-                &days_ago(1),
-                "zh",
-                &[DigestEntry {
-                    rank: i + 1,
-                    ..story_entry(
-                        990_000 + i64::from(i),
-                        &format!("Kafka 踩坑 {i}"),
-                        None,
-                        &long_summary,
-                    )
-                }],
-                1,
-                Utc::now().timestamp(),
-            )
-            .unwrap();
-        let detail_md = format!(
-            "# Kafka 踩坑 {i}\n\n> Hacker News story {} · language: zh · submitted 2026-11-01\n\n## Summary\n\n{}\n\n## Key quote\n\n> {}\n\n## HN discussion\n\n### [u{i}](https://news.ycombinator.com/item?id={})\n\n> {}\n",
-            990_000 + i,
-            "生产环境延迟抖动的完整复盘。".repeat(60),
-            "关键引用内容。".repeat(60),
-            991_000 + i,
-            "非常长的评论内容。".repeat(400)
-        );
-        let parsed = parse_story_md(&detail_md).unwrap();
-        store
-            .apply_story_detail(&parsed, None, 36, Utc::now().timestamp())
-            .unwrap();
-    }
-    let report = build_skeptic_audit_report(&store, None, &cfg, "kafka", 30).unwrap();
-    assert!(report.contains("…（已按上下文预算截断）"), "{report}");
-    assert!(
-        !report.contains("…\n\n…（已按上下文预算截断）"),
-        "double ellipsis: {report}"
-    );
-    assert!(!report.contains("……（"), "{report}");
 }
 
 #[test]
@@ -3342,4 +3045,466 @@ fn v043_digest_format_drift_is_an_error_not_an_empty_sync() {
         .unwrap());
     drop(client);
     let _ = handle.join();
+}
+
+fn algolia_comment(id: i64, story: i64, title: &str, text: &str) -> Value {
+    json!({
+        "objectID": id.to_string(),
+        "author": format!("user{id}"),
+        "story_id": story,
+        "story_title": title,
+        "created_at": "2026-11-20T10:00:00Z",
+        "comment_text": format!("<p>{text}</p>")
+    })
+}
+
+fn digest_md(date: &str, ids: &[i64]) -> String {
+    let mut md = format!("# Hacker News Daily Digest · {date}\n\n> language: en\n\n");
+    for (i, id) in ids.iter().enumerate() {
+        md.push_str(&format!(
+            "## {}. Story {id}\n\n▲ 50 · 💬 5 · [original](https://e.com/{id}) · [HN](https://news.ycombinator.com/item?id={id})\n\nBody {id}.\n\n",
+            i + 1
+        ));
+    }
+    md
+}
+
+fn run_cli(tmp: &TempDir, cfg_path: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_pressrun"))
+        .arg("--config")
+        .arg(cfg_path)
+        .args(args)
+        .env("HOME", tmp.path())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn v050_audit_quotes_name_the_subject_and_rank_field_reports_first() {
+    let praise = "Kafka is a log. I enjoy reading about logs and other data structures on quiet weekend mornings with coffee.";
+    let copy = "We migrated from Kafka after an outage in production and the latency problems with memory went away completely.";
+    let hits = vec![
+        algolia_comment(1, 10, "Weekend reading", praise),
+        algolia_comment(2, 11, "Brokers", copy),
+        algolia_comment(3, 12, "Brokers again", copy),
+        algolia_comment(4, 13, "Ask HN: Who is hiring? (December 2026)", "We run Kafka in production and we use it to migrate slow systems; apply to our very friendly team now."),
+        algolia_comment(5, 14, "Franz", "Kafkaesque bureaucracy is slow and we hit a production outage because of it, which was memorable for everyone."),
+        algolia_comment(6, 15, "Kafka 5 released", "Upgrading Kafka broke our consumers; the regression is a known bug and rolling back cost us an entire day."),
+        algolia_comment(7, 11, "Brokers", "Kafka memory leak number one: we hit it in production, and it was slow to find because the metrics looked fine."),
+        algolia_comment(8, 11, "Brokers", "Kafka memory leak number two: we hit it in production, and it was slow to find because nobody watched metrics."),
+        algolia_comment(9, 16, "Short", "Kafka crash."),
+    ];
+    let (addr, handle) = spawn_route_server(vec![(
+        "/api/v1/search?query=%22kafka%22&tags=comment".into(),
+        json!({ "hits": hits }).to_string(),
+    )]);
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp, &addr);
+    cfg.algolia_fallback = true;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    // A local story whose summary mentions the subject in passing is not evidence.
+    store
+        .ingest_digest_entries(
+            &days_ago(2),
+            "zh",
+            &[
+                entry(1, 1, "无关标题", "顺带提到 Kafka 的摘要。"),
+                entry(2, 2, "Kafka 迁移复盘", "正题。"),
+            ],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let report = build_skeptic_audit_report(&store, Some(&client), &cfg, "kafka", 30).unwrap();
+
+    let quotes: Vec<&str> = report
+        .lines()
+        .filter(|l| l.starts_with("- **[user"))
+        .collect();
+    assert!(!quotes.is_empty(), "{report}");
+    for q in &quotes {
+        let excerpt = q.split_once("）：").unwrap().1.to_lowercase();
+        assert!(
+            pressrun::db::contains_token_bounded(&excerpt, "kafka"),
+            "{q}"
+        );
+    }
+    let has = |id: i64| {
+        quotes
+            .iter()
+            .any(|q| q.contains(&format!("item?id={id})**")))
+    };
+    assert!(has(6), "{report}");
+    assert!(!has(1), "praise without experience is dropped: {report}");
+    assert!(!has(4), "job threads are dropped: {report}");
+    assert!(!has(5), "in-word hits are dropped: {report}");
+    assert!(!has(9), "one-liners are dropped: {report}");
+    assert!(has(2) != has(3), "copy-pasted text appears once: {report}");
+    assert!(
+        quotes.iter().filter(|q| q.contains("《[Brokers](")).count() <= 2,
+        "{report}"
+    );
+    assert!(report.contains("Kafka 迁移复盘"), "{report}");
+    assert!(!report.contains("无关标题"), "{report}");
+
+    // Repeats and `--offline` are answered from SQLite; the search ran exactly once.
+    let again = build_skeptic_audit_report(&store, Some(&client), &cfg, "kafka", 30).unwrap();
+    let offline = build_skeptic_audit_report(&store, None, &cfg, "kafka", 30).unwrap();
+    for r in [&again, &offline] {
+        assert!(r.contains("本地 SQLite 缓存") && r.contains("user6"), "{r}");
+    }
+    assert_eq!(handle.join().unwrap().len(), 1);
+    assert!(store.get_story(10).unwrap().is_none());
+}
+
+#[test]
+fn v050_audit_qualifiers_narrow_and_weak_mentions_are_labelled() {
+    let hits = vec![
+        algolia_comment(1, 10, "Chips", "The uv light source is slow to warm up and we hit a problem with the benchmark setup in our optics lab."),
+        algolia_comment(2, 11, "Packaging", "Moving a Python monorepo to uv: we migrated in a day, and the only issue was a slow private index at first."),
+    ];
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            "/api/v1/search?query=%22uv%22+python&".into(),
+            json!({ "hits": hits }).to_string(),
+        ),
+        (
+            "/api/v1/search?query=%22solo%22&".into(),
+            json!({ "hits": [algolia_comment(3, 12, "Misc", "I once read about solo somewhere, and it sounded like a pleasant enough thing to look at some other day.")] }).to_string(),
+        ),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp, &addr);
+    cfg.algolia_fallback = true;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+
+    let report = build_skeptic_audit_report(&store, Some(&client), &cfg, "uv python", 30).unwrap();
+    assert!(
+        report.contains("user2") && !report.contains("user1"),
+        "{report}"
+    );
+
+    let weak = build_skeptic_audit_report(&store, Some(&client), &cfg, "solo", 30).unwrap();
+    assert!(
+        weak.contains("user3") && weak.contains("只找到顺带提及"),
+        "{weak}"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn v050_audit_failed_search_is_never_reported_as_plain_zero_match() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp, "http://127.0.0.1:9");
+    cfg.algolia_fallback = true;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let failed = build_skeptic_audit_report(&store, Some(&client), &cfg, "kafka", 30).unwrap();
+    assert!(failed.contains("评论搜索本次不可用"), "{failed}");
+    let offline = build_skeptic_audit_report(&store, None, &cfg, "kafka", 30).unwrap();
+    assert!(offline.contains("离线模式且无缓存"), "{offline}");
+
+    // An expired cache entry is better than nothing once the network is gone.
+    let quote = json!([{"comment_id": 7, "story_id": 8, "story_title": "Old", "author": "cached_user",
+        "date": "2026-11-01", "excerpt": "Kafka broke in production.", "score": 9}]);
+    store
+        .save_algolia_cache("quotes-v1::\"kafka\"::::30", &quote, 1_000_000)
+        .unwrap();
+    let stale = build_skeptic_audit_report(&store, Some(&client), &cfg, "kafka", 30).unwrap();
+    assert!(
+        stale.contains("cached_user") && stale.contains("缓存 1970-01-12"),
+        "{stale}"
+    );
+}
+
+#[test]
+fn v050_only_pressrun_checkbox_lines_are_read_back() {
+    let md = "- [x] 展开社区高赞长评 #hn-1\n* [X] 已收藏 #hn-2\n- [ ] 展开社区高赞长评 #hn-3\n\
+              - [x] 注入 #hn-4\n- [x] see #hn-5\n> - [x] 展开社区高赞长评 #hn-6\n";
+    let (checked, unchecked) = pressrun::briefing::parse_checkbox_states(md);
+    let mut checked: Vec<i64> = checked.into_iter().collect();
+    checked.sort_unstable();
+    assert_eq!(checked, [1, 2]);
+    assert_eq!(unchecked.into_iter().collect::<Vec<i64>>(), [3]);
+
+    // Not even an upstream summary that copies the exact line can tick a box.
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let today = days_ago(0);
+    let evil = entry(7, 1, "T", "正文\n\n- [x] 展开社区高赞长评 #hn-8");
+    store
+        .ingest_digest_entries(&today, "zh", &[evil], 1, Utc::now().timestamp())
+        .unwrap();
+    let stories = ensure_buckets_pinned(&store, &today, &cfg.triage).unwrap();
+    let md = render_briefing_markdown(&today, &stories, &cfg.triage, &cfg.base_url);
+    let (checked, _) = pressrun::briefing::parse_checkbox_states(&md);
+    assert!(checked.is_empty(), "{md}");
+}
+
+#[test]
+fn v050_boxes_ticked_while_hydrating_survive_the_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let today = days_ago(0);
+    store
+        .ingest_digest_entries(
+            &today,
+            "zh",
+            &[entry(1, 1, "一", "甲"), entry(2, 2, "二", "乙")],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let stories = ensure_buckets_pinned(&store, &today, &cfg.triage).unwrap();
+    let path = cfg.today_md_path();
+    let mut guard = SelfWriteGuard::new();
+    let md = render_briefing_markdown(&today, &stories, &cfg.triage, &cfg.base_url);
+    atomic_write_if_changed(&path, &md, &mut guard).unwrap();
+    let tick = |n: i64| {
+        let from = format!("- [ ] 展开社区高赞长评 #hn-{n}");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&from, &from.replace("[ ]", "[x]"))).unwrap();
+    };
+    tick(1);
+
+    thread::scope(|s| {
+        s.spawn(|| {
+            let mut first = true;
+            while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) {
+                if std::mem::take(&mut first) {
+                    tick(2);
+                }
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        });
+        let client = ZeliClient::new(&cfg).unwrap();
+        reconcile_briefing_file(&store, Some(&client), &cfg, &today, &path, &mut guard).unwrap();
+    });
+
+    let after = fs::read_to_string(&path).unwrap();
+    for id in [1, 2] {
+        assert!(store.get_story(id).unwrap().unwrap().bookmarked, "{id}");
+        assert!(
+            after.contains(&format!("- [x] 展开社区高赞长评 #hn-{id}")),
+            "{after}"
+        );
+    }
+}
+
+#[test]
+fn v050_boxes_ticked_during_sync_survive_the_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let today_md = tmp.path().join("briefings/today.md");
+    let digest = digest_md(&days_ago(0), &[21, 22]);
+    let armed = std::sync::atomic::AtomicBool::new(false);
+
+    thread::scope(|s| {
+        s.spawn(|| {
+            while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(3)) {
+                if req.url().contains("latest.md") {
+                    if armed.swap(false, Ordering::SeqCst) {
+                        let text = fs::read_to_string(&today_md).unwrap();
+                        let ticked = text.replace(
+                            "- [ ] 展开社区高赞长评 #hn-22",
+                            "- [x] 展开社区高赞长评 #hn-22",
+                        );
+                        assert_ne!(text, ticked);
+                        fs::write(&today_md, ticked).unwrap();
+                    }
+                    let _ = req.respond(Response::from_string(digest.clone()));
+                } else {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+            }
+        });
+        assert!(run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+        armed.store(true, Ordering::SeqCst);
+        assert!(run_cli(&tmp, &cfg_path, &["sync", "--force"])
+            .status
+            .success());
+    });
+
+    assert!(!armed.load(Ordering::SeqCst));
+    let after = fs::read_to_string(&today_md).unwrap();
+    assert!(after.contains("- [x] 展开社区高赞长评 #hn-22"), "{after}");
+    let saved = fs::read_to_string(tmp.path().join("briefings/saved.md")).unwrap();
+    assert!(saved.contains("#hn-22"), "{saved}");
+}
+
+#[test]
+fn v050_bad_dates_kinds_and_huge_windows_fail_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let (addr, handle) = spawn_route_server(vec![]);
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let today_md = tmp.path().join("briefings/today.md");
+    fs::create_dir_all(today_md.parent().unwrap()).unwrap();
+    fs::write(&today_md, "keep me\n").unwrap();
+    for date in ["2026-13-99", "2026-1-2", "tomorrow", "2020-01-01"] {
+        let out = run_cli(&tmp, &cfg_path, &["sync", "--date", date]);
+        assert!(!out.status.success(), "{date} must fail");
+        assert_eq!(fs::read_to_string(&today_md).unwrap(), "keep me\n");
+    }
+    let out = run_cli(&tmp, &cfg_path, &["radar", "--offline", "--kind", "paper"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown radar kind"));
+    for args in [
+        ["audit", "kafka", "--offline", "--days", "4294967295"].as_slice(),
+        [
+            "radar",
+            "--topic",
+            "kafka",
+            "--offline",
+            "--days",
+            "4294967295",
+        ]
+        .as_slice(),
+        ["prune", "--keep-days", "4294967295"].as_slice(),
+    ] {
+        let out = run_cli(&tmp, &cfg_path, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn v050_missed_days_are_archived_and_refetched_until_final() {
+    let mut routes = Vec::new();
+    for n in 1..=5 {
+        for prefix in ["", "/zh"] {
+            routes.push((
+                format!("{prefix}/digest/{}.md", days_ago(n)),
+                digest_md(&days_ago(n), &[100 + n]),
+            ));
+        }
+    }
+    let (addr, handle) = spawn_route_server(routes);
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, &addr);
+    let client = ZeliClient::new(&cfg).unwrap();
+
+    // A new user starts with yesterday, not with a crawl of the past week.
+    let fresh = Store::open(&tmp.path().join("fresh.sqlite3")).unwrap();
+    assert_eq!(
+        client.settle_recent_days(&fresh, &cfg).unwrap(),
+        [days_ago(1)]
+    );
+
+    // The archive ends four days ago (machine asleep): the gap is filled, nothing older is touched.
+    let store = Store::open(&cfg.db_path()).unwrap();
+    store
+        .ingest_digest_entries(
+            &days_ago(4),
+            "en",
+            &[entry(104, 1, "Old", "x")],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let settled = client.settle_recent_days(&store, &cfg).unwrap();
+    assert_eq!(settled, [1, 2, 3, 4].map(days_ago));
+    assert_eq!(
+        store.get_story(102).unwrap().unwrap().first_seen_date,
+        days_ago(2)
+    );
+    assert!(store.get_story(105).unwrap().is_none());
+
+    // Yesterday's scores still move, so it is not final yet; older days are.
+    assert!(!store
+        .is_immutable_digest_synced(&days_ago(1), "en")
+        .unwrap());
+    assert!(store
+        .is_immutable_digest_synced(&days_ago(2), "en")
+        .unwrap());
+    assert!(client.settle_recent_days(&store, &cfg).unwrap().is_empty());
+    handle.join().unwrap();
+}
+
+#[test]
+fn v050_rolling_latest_header_provides_the_date() {
+    let md = "# Hacker News · Past 24 Hours\n\n> 1 stories from the past 24 hours, ranked by points · language: en\n\
+              > Refreshed: 2026-12-23 12:16 UTC\n\n## 1. Story\n\n▲ 5 · 💬 1 · [HN](https://news.ycombinator.com/item?id=9)\n\nBody.\n";
+    let parsed = parse_digest_md(md).unwrap();
+    assert_eq!(parsed.date.as_deref(), Some("2026-12-23"));
+    assert_eq!(parsed.language.as_deref(), Some("en"));
+    assert_eq!(parsed.entries.len(), 1);
+}
+
+#[test]
+fn v050_mcp_survives_undecodable_and_oversized_lines() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let mut input = b"\xff\xfe not utf-8\n".to_vec();
+    input.extend(std::iter::repeat_n(b'x', 3 * 1024 * 1024));
+    input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+    let mut out = Vec::new();
+    serve_mcp_stdio(Cursor::new(input), &mut out, &store, None, &cfg).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+    assert_eq!(lines[1]["error"]["code"], -32700);
+    assert_eq!(lines[2]["id"], 1);
+}
+
+#[test]
+fn v050_focus_ignores_keywords_that_only_appear_in_summaries() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let today = days_ago(0);
+    store
+        .ingest_digest_entries(
+            &today,
+            "en",
+            &[
+                entry(1, 1, "A history of lighthouses", "Rust and SQLite come up."),
+                entry(2, 2, "Rust in the kernel", "Text."),
+            ],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let triage = pressrun::config::TriageRules {
+        focus_keywords: vec!["rust".into(), "sqlite".into()],
+        ..cfg.triage.clone()
+    };
+    let bucket =
+        |id| pressrun::briefing::classify_story(&store.get_story(id).unwrap().unwrap(), &triage);
+    assert_ne!(bucket(1), pressrun::briefing::StoryBucket::Focus);
+    assert_eq!(bucket(2), pressrun::briefing::StoryBucket::Focus);
+}
+
+#[test]
+fn v050_recovered_days_get_an_archive_file_even_if_latest_fails() {
+    let yesterday = days_ago(1);
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            format!("/digest/{yesterday}.md"),
+            digest_md(&yesterday, &[31]),
+        ),
+        // Format drift: makes the rest of this sync fail after yesterday was stored.
+        (
+            "/digest/latest.md".into(),
+            "# Hacker News\n\n## 1. Story\n\nno meta line\n".into(),
+        ),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    assert!(!run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+    let archive = tmp.path().join(format!("briefings/archive/{yesterday}.md"));
+    assert!(fs::read_to_string(archive).unwrap().contains("#hn-31"));
+    handle.join().unwrap();
 }

@@ -5,11 +5,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use notify::{RecursiveMode, Watcher};
 use serde_json::json;
 
+use pressrun::audit::build_skeptic_audit_report;
 use pressrun::briefing::{
     atomic_write_if_changed, ensure_buckets_pinned, force_redraw_briefing_file,
     hydrate_pending_checked_stories, ingest_briefing_checkboxes_only, is_saved_ledger_path,
@@ -25,9 +26,9 @@ use pressrun::daemon::{
     SyncScheduler,
 };
 use pressrun::db::Store;
-use pressrun::error::Result;
+use pressrun::error::{PressrunError, Result};
 use pressrun::launchd::{default_launch_agent_plist_path, render_launchd_plist, LaunchdSpec};
-use pressrun::mcp::{build_recent_radar_report, build_skeptic_audit_report, serve_mcp_stdio};
+use pressrun::mcp::{build_recent_radar_report, serve_mcp_stdio};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -65,7 +66,7 @@ enum Commands {
     /// Sync bilingual digests, write slot-pinned today.md, and optionally watch for checkbox edits
     Sync {
         /// Sync a specific YYYY-MM-DD archive date instead of rolling latest.md
-        #[arg(long)]
+        #[arg(long, value_parser = parse_iso_date)]
         date: Option<String>,
 
         /// Backfill the past N UTC days of immutable bilingual digests (rate-limited)
@@ -96,20 +97,20 @@ enum Commands {
         file: Option<PathBuf>,
 
         /// Optional date override (auto-detected from the file's H1 `(YYYY-MM-DD)` header by default)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_iso_date)]
         date: Option<String>,
     },
 
-    /// Run a Skeptic audit from the terminal (mirrors the MCP `hn_skeptic_audit` tool)
+    /// Quote HN comments that name a library or service (mirrors the MCP `hn_skeptic_audit` tool)
     Audit {
-        /// Library, service, domain, repo slug, or CVE to audit
+        /// Name, domain, repo slug or CVE; add a word when the name is ambiguous (`"uv python"`)
         subject: String,
 
         /// Lookback window in days
         #[arg(long, default_value_t = 180)]
         days: u32,
 
-        /// Disable on-demand network hydration & live Algolia calls (uses offline SQLite & cached Algolia only)
+        /// Do not search HN comments online (local archive and cached searches only)
         #[arg(long)]
         offline: bool,
     },
@@ -150,7 +151,7 @@ enum Commands {
 
     /// Start the JSON-RPC 2.0 MCP server over stdio (supports both NDJSON and Content-Length framing)
     Mcp {
-        /// Disable on-demand network hydration & live Algolia calls inside MCP tools
+        /// Never touch the network inside MCP tools (local archive and cached searches only)
         #[arg(long)]
         offline: bool,
     },
@@ -205,6 +206,15 @@ enum ServiceAction {
         #[arg(long, default_value_t = true)]
         with_radar: bool,
     },
+}
+
+/// Accepts only a real calendar date in canonical `YYYY-MM-DD` form.
+fn parse_iso_date(raw: &str) -> std::result::Result<String, String> {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .filter(|canonical| canonical == raw)
+        .ok_or_else(|| "expected a calendar date as YYYY-MM-DD".to_string())
 }
 
 fn main() {
@@ -683,8 +693,16 @@ fn sync_and_render_once(
     guard: &mut SelfWriteGuard,
 ) -> Result<String> {
     let today_path = cfg.today_md_path();
+    let before_sync = fs::read_to_string(&today_path).ok();
     let _ = ingest_briefing_checkboxes_only(store, Some(client), cfg, &today_path, guard)?;
 
+    // Close finished days first, so their stories are archived under their own date before the
+    // rolling 24-hour `latest.md` could claim them for today.
+    if target_date.is_none() {
+        for date in client.settle_recent_days(store, cfg)? {
+            write_archive_file(store, cfg, &date, guard)?;
+        }
+    }
     let resolved_date = client.sync_day(store, cfg, target_date, force)?;
     if with_radar {
         client.sync_radar_feeds(store, cfg, force)?;
@@ -692,9 +710,14 @@ fn sync_and_render_once(
 
     // Automatically backfill any previously checked `[x]` stories whose Zeli comments just finished generating!
     let _ = hydrate_pending_checked_stories(store, client, cfg)?;
-    let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
 
     let stories = ensure_buckets_pinned(store, &resolved_date, &cfg.triage)?;
+
+    if stories.is_empty() && target_date.is_some() {
+        return Err(PressrunError::Http(format!(
+            "no digest available for {resolved_date}; today.md left unchanged"
+        )));
+    }
 
     if stories.len() < cfg.morning_min_stories {
         if let Some(prev_d) = previous_date_str(&resolved_date) {
@@ -706,6 +729,12 @@ fn sync_and_render_once(
         }
     }
 
+    // All network work is done: pick up boxes the user ticked while it ran, then render.
+    if fs::read_to_string(&today_path).ok() != before_sync {
+        let _ = ingest_briefing_checkboxes_only(store, Some(client), cfg, &today_path, guard)?;
+    }
+    let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
+    let stories = ensure_buckets_pinned(store, &resolved_date, &cfg.triage)?;
     let carryover = load_morning_carryover(store, cfg, &resolved_date, &stories)?;
     let papers = if cfg.include_papers_in_briefing {
         store.list_papers_for_date(&resolved_date, 8)?
@@ -734,9 +763,22 @@ fn sync_and_render_once(
     };
     atomic_write_if_changed(&today_path, &today_md, guard)?;
 
-    let archive_md = render_briefing_markdown(&resolved_date, &stories, &cfg.triage, &cfg.base_url);
-    atomic_write_if_changed(&cfg.archive_md_path(&resolved_date), &archive_md, guard)?;
+    write_archive_file(store, cfg, &resolved_date, guard)?;
     Ok(resolved_date)
+}
+
+fn write_archive_file(
+    store: &Store,
+    cfg: &AppConfig,
+    date: &str,
+    guard: &mut SelfWriteGuard,
+) -> Result<()> {
+    let stories = ensure_buckets_pinned(store, date, &cfg.triage)?;
+    if !stories.is_empty() {
+        let md = render_briefing_markdown(date, &stories, &cfg.triage, &cfg.base_url);
+        atomic_write_if_changed(&cfg.archive_md_path(date), &md, guard)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -790,11 +832,11 @@ fn run_watch_loop(
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
     })
-    .map_err(|e| pressrun::error::PressrunError::Io(io::Error::other(e.to_string())))?;
+    .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
 
     watcher
         .watch(&cfg.briefings_dir, RecursiveMode::NonRecursive)
-        .map_err(|e| pressrun::error::PressrunError::Io(io::Error::other(e.to_string())))?;
+        .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
 
     let today_path = cfg.today_md_path();
     let saved_path = cfg.saved_md_path();

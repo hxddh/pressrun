@@ -28,9 +28,12 @@ closed port `127.0.0.1:9`. CLI behaviour is tested by spawning `env!("CARGO_BIN_
   live only in `algolia_cache` as JSON bundles. Never write placeholder Algolia rows into `stories`.
 - **Slots are pinned.** `first_seen_date`, `edition_slot` and `pinned_bucket` are set once. Slot `0`
   is Show HN radar and slot `99` is ad-hoc hydration; neither should inflate the `[印次 #N]` count.
+- **Quotes name the subject.** `audit` never prints an excerpt that does not contain the subject's
+  name, and always states which sources it could not reach.
 - **Checkbox semantics.** `today.md` `[x]` sets `user_checked` and bookmarks only on the 0 → 1
   transition. Only `saved.md` clears `bookmarked`. `SelfWriteGuard` stops the watcher from looping
-  on pressrun's own writes.
+  on pressrun's own writes. Re-read the file right before rewriting it: users tick boxes while
+  pressrun waits for the network.
 
 ## Source map
 
@@ -41,7 +44,8 @@ closed port `127.0.0.1:9`. CLI behaviour is tested by spawning `env!("CARGO_BIN_
 | `src/db.rs` | SQLite schema and migrations, FTS5 search, radar queries, prune, diagnostics |
 | `src/briefing.rs` | Rendering `today.md` / `saved.md`, checkbox reconcile, atomic writes |
 | `src/mcp.rs` | JSON-RPC framing (NDJSON + `Content-Length`), the two tools, safe truncation |
-| `src/algolia.rs` | Algolia fallback, rebuttals, `strip_hn_html` |
+| `src/audit.rs` | `hn_skeptic_audit`: subject parsing, evidence ranking, report |
+| `src/algolia.rs` | HN comment search, `strip_hn_html` |
 | `src/parser.rs` | Zeli digest/story Markdown and JSON parsers, link and domain helpers |
 | `src/{config,daemon,launchd}.rs` | Config and paths, signals/lock/log rotation, plist rendering |
 
