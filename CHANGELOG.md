@@ -4,7 +4,7 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.5.1] - Unreleased
+## [0.5.1] - 2026-12-24
 
 Makes it clear why a ticked box or a radar query shows nothing. No new dependencies, subcommands,
 config keys, MCP tools or database columns.
