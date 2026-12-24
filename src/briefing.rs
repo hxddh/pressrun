@@ -108,6 +108,11 @@ pub fn parse_briefing_header_date(md: &str) -> Option<String> {
 const EXPAND_LABEL: &str = "展开社区高赞长评";
 const SAVED_LABEL: &str = "已收藏";
 
+/// Header line of `today.md`; [`render_archive_markdown`] swaps it for [`ARCHIVE_NOTE`].
+const TODAY_NOTE: &str =
+    "> 本文件会自动重写：只识别 `today.md` 里的勾选，保存后才生效；批注请写到其他笔记。";
+const ARCHIVE_NOTE: &str = "> 归档副本：守护进程不监听本文件。要在这里勾选，请保存后运行 `pressrun reconcile --file <本文件路径>`；批注请写到其他笔记。";
+
 /// Upstream text rendered outside a blockquote must not look like one of our checkbox lines.
 /// The escape is invisible in rendered Markdown.
 fn defuse_checkbox_markers(text: &str) -> String {
@@ -318,11 +323,12 @@ pub fn hydrate_pending_checked_stories(
         if is_shutdown_requested() {
             break;
         }
-        if client
-            .hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false)
-            .is_ok()
-            && store.get_story(id)?.and_then(|s| s.comments_md).is_some()
-        {
+        let fetched = client.hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false);
+        if fetched.is_err() {
+            // Due again at once, but behind the stories that have waited longer.
+            store.record_story_404_backoff(id, 0, Utc::now().timestamp())?;
+        }
+        if fetched.is_ok() && store.get_story(id)?.and_then(|s| s.comments_md).is_some() {
             newly_ready += 1;
         }
     }
@@ -425,12 +431,13 @@ pub fn reconcile_briefing_file(
         == Some("archive");
 
     let stories = ensure_buckets_pinned(store, &effective_date, &cfg.triage)?;
-    let carryover = if is_archive_file {
-        None
-    } else {
-        load_morning_carryover(store, cfg, &effective_date, &stories)?
-    };
-    let papers = if !is_archive_file && cfg.include_papers_in_briefing {
+    if is_archive_file {
+        let md = render_archive_markdown(&effective_date, &stories, &cfg.triage, &cfg.base_url);
+        atomic_write_if_changed(md_path, &md, guard)?;
+        return Ok(hydrated_count);
+    }
+    let carryover = load_morning_carryover(store, cfg, &effective_date, &stories)?;
+    let papers = if cfg.include_papers_in_briefing {
         store.list_papers_for_date(&effective_date, 8)?
     } else {
         Vec::new()
@@ -524,6 +531,16 @@ pub fn render_briefing_markdown(
     render_briefing_full(date, stories, None, &[], &[], triage, base_url)
 }
 
+/// Same edition as [`render_briefing_markdown`] for `archive/YYYY-MM-DD.md`, which is not watched.
+pub fn render_archive_markdown(
+    date: &str,
+    stories: &[StoryRecord],
+    triage: &TriageRules,
+    base_url: &str,
+) -> String {
+    render_briefing_markdown(date, stories, triage, base_url).replacen(TODAY_NOTE, ARCHIVE_NOTE, 1)
+}
+
 pub fn render_briefing_with_carryover(
     date: &str,
     stories: &[StoryRecord],
@@ -592,7 +609,7 @@ pub fn render_briefing_full(
     }
     out.push('\n');
     out.push_str(&format!(
-        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n> 本文件会自动重写：只识别 `today.md` 里的勾选，批注请写到其他笔记。\n\n"
+        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n{TODAY_NOTE}\n\n"
     ));
 
     if !focus.is_empty() {
@@ -688,7 +705,7 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
     let mut out = String::with_capacity(stories.len() * 480 + 256);
     out.push_str("# Pressrun 永久收藏夹 · Saved Reading Ledger\n\n");
     out.push_str(&format!(
-        "> 共收藏 {} 篇（在 `today.md` 中勾选展开长评即自动沉淀至此；在 `today.md` 中取消勾选仅折叠评论不会丢失收藏。若需移出收藏夹，将下方 `[x]` 改为 `[ ]` 保存即可。）\n> 本文件会自动重写：只识别勾选，批注请写到其他笔记。\n\n",
+        "> 共收藏 {} 篇（在 `today.md` 中勾选展开长评即自动沉淀至此；在 `today.md` 中取消勾选仅折叠评论不会丢失收藏。若需移出收藏夹，将下方 `[x]` 改为 `[ ]` 保存即可。）\n> 本文件会自动重写：只识别勾选，保存后才生效；批注请写到其他笔记。\n\n",
         stories.len()
     ));
 
@@ -811,7 +828,15 @@ fn render_story_block(
             out.push_str(c_md);
             out.push('\n');
         } else {
-            out.push_str("*（该帖社区长评译文尚在异步生成中，后续刷新将自动补齐；可先点击上方 HN 讨论查看实时原帖。）*\n");
+            // `DigestOnly` means Zeli's story page was never received (404, or the fetch failed).
+            let why = if s.hydration_state == HydrationState::DigestOnly {
+                "尚未取到该帖的 Zeli 详情页（上游未收录，或抓取未成功）"
+            } else {
+                "Zeli 已收录该帖，但暂无评论译文"
+            };
+            out.push_str(&format!(
+                "*（{why}。保持勾选，后续同步会重试；有了译文会写入 `saved.md`。可先点击上方 HN 讨论查看原帖。）*\n"
+            ));
         }
         out.push_str("\n</details>\n\n");
     }

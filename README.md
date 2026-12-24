@@ -17,7 +17,7 @@ A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v0.5.0
+VERSION=v0.5.1
 TARGET=aarch64-apple-darwin   # pick your platform
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -29,7 +29,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.1
 ```
 
 ## Quick start
@@ -41,6 +41,15 @@ pressrun audit "rust/tokio" --days 90           # HN comments that name a librar
 pressrun audit "uv python"                      # ambiguous name? add a qualifier
 pressrun radar --kind show --days 14            # recent Show HN launches
 ```
+
+Daily use: keep `pressrun sync --watch` running ([launchd](#macos-launchd-daemon) on macOS, any process supervisor on Linux), open `today.md`, tick a box **and save**.
+
+**A ticked box does nothing?** Check in this order:
+
+1. **Saved?** Only the file on disk counts. If the editor does not reload changed files, reopen it to see the result.
+2. **Daemon running?** See `pressrun status`. Without it, run `pressrun reconcile` after saving.
+3. **Right file?** Only `today.md` and `saved.md` are watched. For an archive file, run `pressrun reconcile --file <path>`.
+4. **Comments ready?** The expanded block says whether the story page or its comments are still missing upstream. Later syncs retry while the box stays ticked, and the comments then appear in `saved.md`.
 
 ## Where files live
 
@@ -62,7 +71,7 @@ Start from [`config.example.toml`](config.example.toml). A leading `~/` is expan
 briefings_dir = "~/Obsidian/MyVault/Briefings"
 ```
 
-Check boxes in `today.md` or `saved.md` as usual. The `--watch` daemon picks up each save within a second. Files in `archive/` are read-only copies: a later sync may rewrite them.
+Check boxes in `today.md` or `saved.md` as usual. The `--watch` daemon picks up each save within a second. Files in `archive/` are copies: they are not watched, and a later sync may rewrite them.
 
 ## macOS launchd daemon
 
@@ -104,7 +113,7 @@ Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefi
 | `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE; further words narrow an ambiguous name, e.g. `neon postgres`), `days` (integer, default 180, 1–3650) | Up to 6 quotes from HN comments that name the subject (local archive + one HN Algolia comment search, cached for an hour), archived stories whose title or domain names it, and related papers. States when a source was unavailable |
 | `hn_recent_radar` | `topic` (string, optional), `kind` (`all` · `show` · `papers` · `ratioed`, default `all`), `days` (integer, default 14, 1–365) | Recent Show HN launches, ratioed threads and Daily Papers (open-source repos first) |
 
-Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand.
+Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand, and they say so when a refresh failed.
 
 ## Design
 

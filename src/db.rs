@@ -330,6 +330,13 @@ impl Store {
         Ok(())
     }
 
+    /// Makes `date` eligible for another fetch, e.g. when its archive file could not be written.
+    pub fn forget_digest_sync(&self, date: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM synced_digests WHERE date = ?1", params![date])?;
+        Ok(())
+    }
+
     pub fn get_endpoint_state(&self, endpoint: &str) -> Result<Option<EndpointStateTuple>> {
         self.conn
             .query_row(
@@ -680,7 +687,8 @@ impl Store {
             HydrationState::SummaryReady
         };
 
-        let retry_at = if has_comments { now_ts + 900 } else { 0 };
+        // Without comments the story stays due, but queues behind those that have waited longer.
+        let retry_at = if has_comments { now_ts + 900 } else { now_ts };
 
         let fallback_date = detail
             .submitted_date
@@ -825,6 +833,8 @@ impl Store {
     /// Lists IDs of checked (`user_checked = 1`) stories whose Zeli comments had not materialized yet
     /// when first checked (`comments_md IS NULL`) and whose retry cooldown has elapsed, so scheduled
     /// refreshes automatically backfill them even when the user hasn't re-edited `today.md`.
+    /// Checked stories still waiting for comments, longest-waiting first, so stories that never get
+    /// comments cannot keep the others out of the batch.
     pub fn list_pending_checked_story_ids(&self, now_ts: i64, limit: usize) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM stories
@@ -832,7 +842,7 @@ impl Store {
                AND comments_md IS NULL
                AND hydration_state < 2
                AND next_retry_at <= ?1
-             ORDER BY first_seen_date DESC, id DESC
+             ORDER BY next_retry_at ASC, first_seen_date DESC, id DESC
              LIMIT ?2",
         )?;
         let ids = stmt
@@ -891,6 +901,17 @@ impl Store {
             .query_map(params![date], row_to_story)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Oldest and newest `published_date` of the stored Daily Papers.
+    pub fn paper_date_range(&self) -> Result<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT MIN(published_date), MAX(published_date) FROM papers",
+                [],
+                |r| Ok(r.get::<_, Option<String>>(0)?.zip(r.get(1)?)),
+            )
+            .map_err(Into::into)
     }
 
     pub fn list_papers_for_date(&self, date: &str, limit: usize) -> Result<Vec<PaperRecord>> {

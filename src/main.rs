@@ -16,7 +16,7 @@ use pressrun::briefing::{
     hydrate_pending_checked_stories, ingest_briefing_checkboxes_only, is_saved_ledger_path,
     load_morning_carryover, parse_briefing_header_date, previous_date_str, prune_archive_files,
     reconcile_briefing_file, reconcile_saved_bookmarks_at, reconcile_saved_bookmarks_file,
-    render_briefing_full, render_briefing_markdown, SelfWriteGuard,
+    render_archive_markdown, render_briefing_full, SelfWriteGuard,
 };
 use pressrun::client::ZeliClient;
 use pressrun::config::{absolutize_path, expand_tilde, AppConfig, APP_NAME, DEFAULT_LAUNCHD_LABEL};
@@ -673,7 +673,7 @@ fn run_backfill(
         let _ = ingest_briefing_checkboxes_only(store, None, cfg, &archive_path, guard)?;
         let stories = ensure_buckets_pinned(store, &d, &cfg.triage)?;
         if !stories.is_empty() {
-            let md = render_briefing_markdown(&d, &stories, &cfg.triage, &cfg.base_url);
+            let md = render_archive_markdown(&d, &stories, &cfg.triage, &cfg.base_url);
             atomic_write_if_changed(&archive_path, &md, guard)?;
         }
         if !cached && cfg.backfill_delay_ms > 0 && offset < days && !is_shutdown_requested() {
@@ -699,8 +699,16 @@ fn sync_and_render_once(
     // Close finished days first, so their stories are archived under their own date before the
     // rolling 24-hour `latest.md` could claim them for today.
     if target_date.is_none() {
+        let mut write_error = None;
         for date in client.settle_recent_days(store, cfg)? {
-            write_archive_file(store, cfg, &date, guard)?;
+            if let Err(e) = write_archive_file(store, cfg, &date, guard) {
+                // Fetch the day again next time; otherwise its file would stay missing for good.
+                store.forget_digest_sync(&date)?;
+                write_error.get_or_insert(e);
+            }
+        }
+        if let Some(e) = write_error {
+            return Err(e);
         }
     }
     let resolved_date = client.sync_day(store, cfg, target_date, force)?;
@@ -775,7 +783,7 @@ fn write_archive_file(
 ) -> Result<()> {
     let stories = ensure_buckets_pinned(store, date, &cfg.triage)?;
     if !stories.is_empty() {
-        let md = render_briefing_markdown(date, &stories, &cfg.triage, &cfg.base_url);
+        let md = render_archive_markdown(date, &stories, &cfg.triage, &cfg.base_url);
         atomic_write_if_changed(&cfg.archive_md_path(date), &md, guard)?;
     }
     Ok(())

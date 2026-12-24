@@ -4,6 +4,29 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-24
+
+Makes it clear why a ticked box or a radar query shows nothing. No new dependencies, subcommands,
+config keys, MCP tools or database columns.
+
+### Changed
+
+- The placeholder in an expanded story tells "story page not received" from "no translated comments
+  yet", and points to `saved.md`, where late comments arrive. It used to promise an automatic
+  refresh that archive files never got.
+- `today.md` and `saved.md` say that a tick counts once the file is saved. Archive files say that
+  they are not watched and name the `reconcile --file` command that works on them.
+- The READMEs describe daily use and a four-step check for ticks that seem to do nothing.
+
+### Fixed
+
+- **`hn_recent_radar` / `radar` no longer hides a failed refresh.** The report names the feeds that
+  could not be refreshed, and an empty result lists the local coverage of stories and papers.
+- Ticked stories that never get comments no longer keep older ones from being retried: each sync
+  tries ten stories, now the longest-waiting instead of the newest.
+- A recovered day whose archive file could not be written is fetched and written again by the next
+  sync.
+
 ## [0.5.0] - 2026-12-23
 
 `audit` now quotes comments instead of threads, and the archive and checkboxes no longer lose data.
