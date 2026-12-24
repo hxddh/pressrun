@@ -17,7 +17,7 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-VERSION=v0.5.0
+VERSION=v0.5.1
 TARGET=aarch64-apple-darwin   # 按你的平台选择
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -29,7 +29,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.1
 ```
 
 ## 快速上手
@@ -41,6 +41,15 @@ pressrun audit "rust/tokio" --days 90           # 查找点名某个库的 HN �
 pressrun audit "uv python"                      # 名字有歧义时，加一个限定词
 pressrun radar --kind show --days 14            # 近期 Show HN 新项目
 ```
+
+日常使用：让 `pressrun sync --watch` 常驻（macOS 用 [launchd](#macos-launchd-后台常驻)，Linux 用任意进程管理器），打开 `today.md`，勾选复选框**并保存**。
+
+**勾选后没反应？** 按这个顺序排查：
+
+1. **保存了吗？** 只以磁盘上的文件为准。编辑器如果不会自动重新加载，请重新打开文件查看结果。
+2. **守护进程在运行吗？** 用 `pressrun status` 查看。没有运行时，保存后手动执行 `pressrun reconcile`。
+3. **文件对吗？** 只监听 `today.md` 和 `saved.md`。归档文件请执行 `pressrun reconcile --file <路径>`。
+4. **评论就绪了吗？** 展开块会说明是详情页还没取到，还是暂无评论译文。保持勾选，后续同步会重试，补到的评论会出现在 `saved.md`。
 
 ## 文件位置
 
@@ -62,7 +71,7 @@ pressrun radar --kind show --days 14            # 近期 Show HN 新项目
 briefings_dir = "~/Obsidian/MyVault/Briefings"
 ```
 
-照常在 `today.md` 或 `saved.md` 里勾选复选框即可，`--watch` 守护进程会在一秒内响应每次保存。`archive/` 里的文件只供阅读，之后的同步可能重写它们。
+照常在 `today.md` 或 `saved.md` 里勾选复选框即可，`--watch` 守护进程会在一秒内响应每次保存。`archive/` 里的文件是副本：不会被监听，之后的同步也可能重写它们。
 
 ## macOS launchd 后台常驻
 
@@ -104,7 +113,7 @@ launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
 | `hn_skeptic_audit` | `subject`（字符串，必填；名称、slug、`http(s)://` URL 或 CVE；名字有歧义时可追加限定词，如 `neon postgres`），`days`（整数，默认 180，范围 1–3650） | 最多 6 条点名该对象的 HN 评论引文（本地归档 + 一次 HN Algolia 评论检索，缓存 1 小时）、标题或域名点名它的归档帖子，以及关联论文；某个来源不可用时会明确说明 |
 | `hn_recent_radar` | `topic`（字符串，可选），`kind`（`all` · `show` · `papers` · `ratioed`，默认 `all`），`days`（整数，默认 14，范围 1–365） | 近期 Show HN 新项目、高争议讨论与每日论文（优先列出开源仓库） |
 
-两个工具都返回 Markdown。除非以 `pressrun mcp --offline` 运行，缺失或过期的数据会按需从上游拉取。
+两个工具都返回 Markdown。除非以 `pressrun mcp --offline` 运行，缺失或过期的数据会按需从上游拉取；刷新失败时会在结果里注明。
 
 ## 设计取舍
 

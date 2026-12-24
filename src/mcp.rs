@@ -1,10 +1,13 @@
 use std::io::{BufRead, Write};
 
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::audit::build_skeptic_audit_report;
 use crate::briefing::markdown_link_target;
-use crate::client::{RadarFeeds, ZeliClient};
+use crate::client::{
+    RadarFeeds, ZeliClient, PAPERS_FEED, PAPERS_TTL_SECS, SHOW_FEED, SHOW_TTL_SECS,
+};
 use crate::config::{AppConfig, APP_NAME};
 use crate::db::{PaperRecord, Store, StoryRecord};
 use crate::error::{PressrunError, Result};
@@ -79,10 +82,12 @@ pub fn build_recent_radar_report(
         Vec::new()
     };
 
+    let stale = stale_radar_note(store, client.is_some(), kind)?;
     if stories.is_empty() && papers.is_empty() {
         let scope = topic.unwrap_or("全部主题");
         return Ok(format!(
-            "近 {days} 天本地雷达缓存中未找到匹配 \"{scope}\" (kind={kind}) 的记录。\n\n数据归因: via Zeli ({})",
+            "近 {days} 天本地雷达缓存中未找到匹配 \"{scope}\" (kind={kind}) 的记录。\n\n{}{stale}\n数据归因: via Zeli ({})",
+            radar_coverage(store, kind)?,
             cfg.base_url
         ));
     }
@@ -93,8 +98,73 @@ pub fn build_recent_radar_report(
         days,
         &stories,
         &papers,
+        &stale,
         &cfg.base_url,
     ))
+}
+
+/// The feeds `kind` depends on: display name, endpoint and freshness window.
+fn radar_feeds_for(kind: &str) -> Vec<(&'static str, &'static str, i64)> {
+    let mut feeds = Vec::new();
+    if matches!(kind, "all" | "show") {
+        feeds.push(("Show HN 榜", SHOW_FEED, SHOW_TTL_SECS));
+    }
+    if matches!(kind, "all" | "papers") {
+        feeds.push(("每日论文", PAPERS_FEED, PAPERS_TTL_SECS));
+    }
+    feeds
+}
+
+/// Warns when a feed is older than its freshness window, i.e. offline or the refresh just failed.
+/// Empty when everything is fresh.
+fn stale_radar_note(store: &Store, online: bool, kind: &str) -> Result<String> {
+    let now_ts = Utc::now().timestamp();
+    let mut stale = Vec::new();
+    for (name, path, ttl) in radar_feeds_for(kind) {
+        if store.should_poll_endpoint(path, ttl, now_ts)? {
+            stale.push(name);
+        }
+    }
+    if stale.is_empty() {
+        return Ok(String::new());
+    }
+    let why = if online {
+        "本次刷新失败"
+    } else {
+        "离线模式，未刷新"
+    };
+    Ok(format!(
+        "> ⚠ {why}：{}。结果只反映本地缓存。\n",
+        stale.join("、")
+    ))
+}
+
+/// What an empty result was searched in, so "not synced" is never mistaken for "does not exist".
+/// Stories and papers come from different feeds and are listed separately.
+fn radar_coverage(store: &Store, kind: &str) -> Result<String> {
+    let range = |r: Option<(String, String)>| {
+        r.map_or("尚无数据".to_string(), |(a, b)| format!("{a} .. {b}"))
+    };
+    let mut parts = Vec::new();
+    if kind != "papers" {
+        let digests = store
+            .oldest_digest_story_date()?
+            .zip(store.latest_digest_story_date()?);
+        parts.push(format!("日报帖子 {}", range(digests)));
+    }
+    if matches!(kind, "all" | "papers") {
+        parts.push(format!("论文 {}", range(store.paper_date_range()?)));
+    }
+    for (name, path, _) in radar_feeds_for(kind) {
+        let last = store
+            .get_endpoint_state(path)?
+            .and_then(|(ts, _, _)| DateTime::from_timestamp(ts, 0))
+            .map_or("从未成功".to_string(), |d| {
+                d.format("%Y-%m-%d %H:%M UTC").to_string()
+            });
+        parts.push(format!("{name}上次刷新 {last}"));
+    }
+    Ok(format!("> 本地覆盖：{}\n", parts.join(" · ")))
 }
 
 pub fn serve_mcp_stdio<R: BufRead, W: Write>(
@@ -442,12 +512,17 @@ fn format_radar_results(
     days: u32,
     stories: &[StoryRecord],
     papers: &[PaperRecord],
+    stale_note: &str,
     base_url: &str,
 ) -> String {
     let base = base_url.trim_end_matches('/');
     let scope = topic.unwrap_or("全部");
     let mut out =
         format!("# HN 与每日论文技术雷达（主题：`{scope}` · 类型：`{kind}` · 近 {days} 天）\n\n");
+    if !stale_note.is_empty() {
+        out.push_str(stale_note);
+        out.push('\n');
+    }
 
     if !stories.is_empty() {
         out.push_str("## Hacker News 高信号项目与讨论\n\n");

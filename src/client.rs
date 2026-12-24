@@ -13,6 +13,11 @@ use crate::parser::{
 
 pub const MAX_HTTP_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
+pub const SHOW_FEED: &str = "/api/hn-content?type=show&locale=zh";
+pub const SHOW_TTL_SECS: i64 = 900;
+pub const PAPERS_FEED: &str = "/api/daily-papers-content?locale=zh";
+pub const PAPERS_TTL_SECS: i64 = 3_600;
+
 /// How far back [`ZeliClient::settle_recent_days`] looks. Matches the minimum `prune` retention, so
 /// it never downloads days that `prune` just removed.
 pub const SETTLE_WINDOW_DAYS: i64 = 7;
@@ -329,8 +334,8 @@ impl ZeliClient {
         let now_ts = Utc::now().timestamp();
         let today_utc = Utc::now().format("%Y-%m-%d").to_string();
 
-        let show_path = "/api/hn-content?type=show&locale=zh";
-        if feeds.show && (force || store.should_poll_endpoint(show_path, 900, now_ts)?) {
+        let show_path = SHOW_FEED;
+        if feeds.show && (force || store.should_poll_endpoint(show_path, SHOW_TTL_SECS, now_ts)?) {
             abort_if_shutdown()?;
             let prev_etag = if force {
                 None
@@ -350,8 +355,10 @@ impl ZeliClient {
             }
         }
 
-        let papers_path = "/api/daily-papers-content?locale=zh";
-        if feeds.papers && (force || store.should_poll_endpoint(papers_path, 3600, now_ts)?) {
+        let papers_path = PAPERS_FEED;
+        if feeds.papers
+            && (force || store.should_poll_endpoint(papers_path, PAPERS_TTL_SECS, now_ts)?)
+        {
             abort_if_shutdown()?;
             let prev_etag = if force {
                 None

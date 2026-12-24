@@ -49,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/0.5.0 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/0.5.1 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -1421,7 +1421,7 @@ fn r3_pending_checked_young_story_auto_hydrates_on_subsequent_refresh_despite_se
     .unwrap();
     reconcile_briefing_file(&store, Some(&client), &cfg, date, &today_path, &mut guard).unwrap();
     let interim_md = fs::read_to_string(&today_path).unwrap();
-    assert!(interim_md.contains("后续刷新将自动补齐"));
+    assert!(interim_md.contains("暂无评论译文"));
     assert!(guard.is_self_write(&today_path, &interim_md));
 
     // Scheduled background refresh runs WITHOUT user touching `today.md` again:
@@ -1432,7 +1432,7 @@ fn r3_pending_checked_young_story_auto_hydrates_on_subsequent_refresh_despite_se
     let refreshed_stories = ensure_buckets_pinned(&store, date, &cfg.triage).unwrap();
     let final_md = render_briefing_markdown(date, &refreshed_stories, &cfg.triage, &cfg.base_url);
     assert!(final_md.contains("storage_vet"));
-    assert!(!final_md.contains("后续刷新将自动补齐"));
+    assert!(!final_md.contains("暂无评论译文"));
 
     handle.join().unwrap();
 }
@@ -3507,4 +3507,216 @@ fn v050_recovered_days_get_an_archive_file_even_if_latest_fails() {
     let archive = tmp.path().join(format!("briefings/archive/{yesterday}.md"));
     assert!(fs::read_to_string(archive).unwrap().contains("#hn-31"));
     handle.join().unwrap();
+}
+
+#[test]
+fn v051_placeholder_tells_missing_pages_from_missing_comments() {
+    let tmp = TempDir::new().unwrap();
+    let young = parse_story_md(&fixture_str("story_young_50661646.md")).unwrap();
+    let (addr, handle) = spawn_route_server(vec![(
+        format!("/zh/story/{}.md", young.id),
+        fixture_str("story_young_50661646.md"),
+    )]);
+    let cfg = test_config(&tmp, &addr);
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let today = days_ago(0);
+    store
+        .ingest_digest_entries(
+            &today,
+            "zh",
+            &[
+                entry(1, 1, "未收录", "甲"),
+                entry(young.id, 2, "无评论", "乙"),
+            ],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let block = |id: i64| {
+        store.set_user_checked(id, true).unwrap();
+        client.hydrate_story(&store, id, 2_000, 36, false).unwrap();
+        let story = store.get_story(id).unwrap().unwrap();
+        render_briefing_markdown(&today, &[story], &cfg.triage, &cfg.base_url)
+    };
+    let missing = block(1);
+    assert!(missing.contains("尚未取到该帖的 Zeli 详情页"), "{missing}");
+    let silent = block(young.id);
+    assert!(
+        silent.contains("Zeli 已收录该帖，但暂无评论译文"),
+        "{silent}"
+    );
+    for md in [missing, silent] {
+        assert!(md.contains("有了译文会写入 `saved.md`"), "{md}");
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn v051_stories_without_comments_do_not_starve_older_checked_ones() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let now_ts = Utc::now().timestamp();
+    let young = parse_story_md(&fixture_str("story_young_50661646.md")).unwrap();
+    assert!(young.comments_md.is_none());
+    let newer: Vec<DigestEntry> = (1..=12).map(|i| entry(i, i as u32, "新帖", "甲")).collect();
+    store
+        .ingest_digest_entries(&days_ago(1), "zh", &newer, 1, now_ts)
+        .unwrap();
+    store
+        .ingest_digest_entries(&days_ago(3), "zh", &[entry(99, 1, "旧帖", "乙")], 1, now_ts)
+        .unwrap();
+    for id in (1..=12).chain([99]) {
+        store.set_user_checked(id, true).unwrap();
+    }
+    // Two hourly rounds in which every fetched page still has no comments.
+    let mut tried = Vec::new();
+    for round in 1..=2 {
+        let ts = now_ts + round * 3_600;
+        for id in store.list_pending_checked_story_ids(ts, 10).unwrap() {
+            let mut detail = young.clone();
+            detail.id = id;
+            store.apply_story_detail(&detail, None, 36, ts).unwrap();
+            tried.push(id);
+        }
+    }
+    assert!(tried.contains(&99), "{tried:?}");
+
+    // A failed fetch moves to the back of the queue as well.
+    let client = ZeliClient::new(&cfg).unwrap();
+    store.set_user_checked(99, false).unwrap();
+    let failing = Store::open(&tmp.path().join("failing.sqlite3")).unwrap();
+    failing
+        .ingest_digest_entries(&days_ago(1), "zh", &newer, 1, now_ts)
+        .unwrap();
+    for id in 1..=12 {
+        failing.set_user_checked(id, true).unwrap();
+    }
+    let first = failing.list_pending_checked_story_ids(now_ts, 10).unwrap();
+    pressrun::briefing::hydrate_pending_checked_stories(&failing, &client, &cfg).unwrap();
+    let second = failing
+        .list_pending_checked_story_ids(now_ts + 60, 2)
+        .unwrap();
+    assert!(second.iter().all(|id| !first.contains(id)), "{second:?}");
+}
+
+#[test]
+fn v051_archive_files_say_they_are_not_watched() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let day = days_ago(3);
+    store
+        .ingest_digest_entries(
+            &day,
+            "zh",
+            &[entry(1, 1, "一", "甲")],
+            1,
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    let stories = ensure_buckets_pinned(&store, &day, &cfg.triage).unwrap();
+    let today_md = render_briefing_markdown(&day, &stories, &cfg.triage, &cfg.base_url);
+    assert!(today_md.contains("保存后才生效") && !today_md.contains("归档副本"));
+
+    // The manual path the note recommends works and keeps the note.
+    let path = cfg.archive_md_path(&day);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, today_md.replace("- [ ]", "- [x]")).unwrap();
+    let mut guard = SelfWriteGuard::new();
+    reconcile_briefing_file(&store, None, &cfg, &day, &path, &mut guard).unwrap();
+    let archived = fs::read_to_string(&path).unwrap();
+    assert!(archived.contains("pressrun reconcile --file"), "{archived}");
+    assert!(!archived.contains("只识别 `today.md`"), "{archived}");
+    assert!(archived.contains("- [x] 展开社区高赞长评 #hn-1"));
+    assert!(store.get_story(1).unwrap().unwrap().bookmarked);
+}
+
+#[test]
+fn v051_failed_archive_write_is_repaired_by_the_next_sync() {
+    let yesterday = days_ago(1);
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            format!("/digest/{yesterday}.md"),
+            digest_md(&yesterday, &[31]),
+        ),
+        (
+            format!("/zh/digest/{yesterday}.md"),
+            digest_md(&yesterday, &[31]),
+        ),
+        ("/digest/latest.md".into(), digest_md(&days_ago(0), &[32])),
+        (
+            "/zh/digest/latest.md".into(),
+            digest_md(&days_ago(0), &[32]),
+        ),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    // A plain file where the archive directory belongs makes the write fail.
+    let archive_dir = tmp.path().join("briefings/archive");
+    fs::create_dir_all(archive_dir.parent().unwrap()).unwrap();
+    fs::write(&archive_dir, "in the way").unwrap();
+    assert!(!run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+
+    fs::remove_file(&archive_dir).unwrap();
+    assert!(run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+    let archived = fs::read_to_string(archive_dir.join(format!("{yesterday}.md"))).unwrap();
+    assert!(archived.contains("#hn-31"), "{archived}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn v051_radar_reports_failed_refreshes_and_coverage() {
+    use pressrun::mcp::build_recent_radar_report;
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let radar = |client: Option<&ZeliClient>, topic: &str, kind: &str| {
+        build_recent_radar_report(&store, client, &cfg, Some(topic), kind, 30, 500).unwrap()
+    };
+
+    let empty = radar(Some(&client), "nothing", "all");
+    assert!(empty.contains("未找到"), "{empty}");
+    assert!(
+        empty.contains("日报帖子 尚无数据 · 论文 尚无数据"),
+        "{empty}"
+    );
+    assert!(
+        empty.contains("本次刷新失败：Show HN 榜、每日论文"),
+        "{empty}"
+    );
+
+    let now_ts = Utc::now().timestamp();
+    let day = days_ago(2);
+    store
+        .ingest_digest_entries(&day, "zh", &[entry(1, 1, "Kafka 复盘", "甲")], 1, now_ts)
+        .unwrap();
+    // Stories and papers are never mixed up, and hits carry the warning too.
+    let papers = radar(None, "nothing", "papers");
+    assert!(papers.contains("论文 尚无数据"), "{papers}");
+    assert!(!papers.contains("日报帖子"), "{papers}");
+    assert!(papers.contains("离线模式，未刷新：每日论文"), "{papers}");
+    let ratioed = radar(None, "nothing", "ratioed");
+    assert!(
+        ratioed.contains(&format!("日报帖子 {day} .. {day}")),
+        "{ratioed}"
+    );
+    assert!(!ratioed.contains("论文 "), "{ratioed}");
+    let hit = radar(Some(&client), "Kafka", "all");
+    assert!(
+        hit.contains("Kafka 复盘") && hit.contains("本次刷新失败"),
+        "{hit}"
+    );
+
+    // Fresh feeds: no warning.
+    for feed in [
+        "/api/hn-content?type=show&locale=zh",
+        "/api/daily-papers-content?locale=zh",
+    ] {
+        store.record_endpoint_poll(feed, None, now_ts).unwrap();
+    }
+    let fresh = radar(None, "Kafka", "all");
+    assert!(!fresh.contains('⚠'), "{fresh}");
 }
