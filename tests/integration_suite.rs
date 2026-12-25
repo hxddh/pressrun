@@ -49,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/0.5.1 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/1.0.0 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -3719,4 +3719,165 @@ fn v051_radar_reports_failed_refreshes_and_coverage() {
     }
     let fresh = radar(None, "Kafka", "all");
     assert!(!fresh.contains('⚠'), "{fresh}");
+}
+
+/// Runs a bare `pressrun` until `ready` holds, then stops it with SIGTERM and returns its stderr.
+fn run_bare_until(tmp: &TempDir, cfg_path: &Path, mut ready: impl FnMut() -> bool) -> String {
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_pressrun"))
+        .arg("--config")
+        .arg(cfg_path)
+        .env("HOME", tmp.path())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !ready() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{stderr}");
+    stderr
+}
+
+#[test]
+fn v100_bare_command_syncs_watches_and_yields_to_a_running_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let today = days_ago(0);
+    let (addr, handle) =
+        spawn_route_server(vec![("/digest/latest.md".into(), digest_md(&today, &[41]))]);
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+
+    // The first run writes today.md, then a saved tick bookmarks the story without a further command.
+    let mut ticked = false;
+    let log = run_bare_until(&tmp, &cfg_path, || {
+        let Ok(md) = fs::read_to_string(cfg.today_md_path()) else {
+            return false;
+        };
+        // Ticking again is harmless; the watcher may not be up at the first attempt.
+        if md.contains("- [ ] 展开社区高赞长评 #hn-41") {
+            fs::write(
+                cfg.today_md_path(),
+                md.replace(
+                    "- [ ] 展开社区高赞长评 #hn-41",
+                    "- [x] 展开社区高赞长评 #hn-41",
+                ),
+            )
+            .unwrap();
+            ticked = true;
+        }
+        ticked
+            && fs::read_to_string(cfg.saved_md_path()).is_ok_and(|saved| saved.contains("#hn-41"))
+    });
+    let saved = fs::read_to_string(cfg.saved_md_path()).unwrap_or_default();
+    assert!(saved.contains("#hn-41"), "{log}\n{saved}");
+    assert!(log.contains("tick a box in"), "{log}");
+    handle.join().unwrap();
+
+    // While a daemon holds the lock, a bare run points at today.md instead of failing.
+    let _lock = DaemonLock::acquire(&cfg.daemon_lock_path()).unwrap();
+    let out = run_cli(&tmp, &cfg_path, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("already running") && stderr.contains("today.md"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn v100_help_and_example_config_stay_short_while_everything_still_works() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, "http://127.0.0.1:9", 0);
+    let help = String::from_utf8(run_cli(&tmp, &cfg_path, &["--help"]).stdout).unwrap();
+    let listed: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert_eq!(listed, ["audit", "status", "mcp", "service", "help"]);
+    for hidden in ["sync", "reconcile", "radar", "prune"] {
+        assert!(help.contains(hidden), "{help}");
+        let out = run_cli(&tmp, &cfg_path, &[hidden, "--help"]);
+        assert!(out.status.success(), "{hidden}");
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example = AppConfig::load(Some(&root.join("config.example.toml"))).unwrap();
+    let defaults = AppConfig::default();
+    assert_eq!(example.briefings_dir, defaults.briefings_dir);
+    assert_eq!(
+        example.triage.focus_keywords,
+        defaults.triage.focus_keywords
+    );
+    // Every key stays documented, in both languages.
+    let all_keys = serde_json::to_value(&defaults).unwrap();
+    for readme in ["README.md", "README.zh-CN.md"] {
+        let text = fs::read_to_string(root.join(readme)).unwrap();
+        for table in [&all_keys, &all_keys["triage"]] {
+            for key in table.as_object().unwrap().keys() {
+                assert!(text.contains(key.as_str()), "{readme} lacks `{key}`");
+            }
+        }
+    }
+}
+
+#[test]
+fn v100_install_launchd_replaces_the_running_agent() {
+    use pressrun::launchd::start_launch_agent;
+    use std::os::unix::process::ExitStatusExt;
+    let reply = |code: i32, stderr: &str| std::process::Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let plist = Path::new("/tmp/a b.plist");
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+
+    // Not loaded yet (bootout fails), and the old daemon needs a moment to go away.
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    start_launch_agent("x.y", plist, Duration::ZERO, |args| {
+        calls.push(args.iter().map(|a| a.to_string()).collect());
+        Ok(reply(if calls.len() < 3 { 5 } else { 0 }, "busy"))
+    })
+    .unwrap();
+    let bootstrap = vec![
+        "bootstrap".to_string(),
+        domain.clone(),
+        "/tmp/a b.plist".into(),
+    ];
+    assert_eq!(
+        calls,
+        [
+            vec!["bootout".to_string(), format!("{domain}/x.y")],
+            bootstrap.clone(),
+            bootstrap
+        ]
+    );
+
+    let err = start_launch_agent("x.y", plist, Duration::ZERO, |_| Ok(reply(5, "no GUI")))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no GUI") && err.contains("a b.plist"), "{err}");
+
+    // `--output` only writes the file.
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, "http://127.0.0.1:9", 0);
+    let dest = tmp.path().join("out.plist");
+    let args = [
+        "service",
+        "install-launchd",
+        "--output",
+        dest.to_str().unwrap(),
+    ];
+    let out = run_cli(&tmp, &cfg_path, &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && dest.exists(), "{stderr}");
+    assert!(!stderr.contains("running in the background"), "{stderr}");
 }

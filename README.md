@@ -2,13 +2,28 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md`) and **Skeptic & Radar MCP server** (stdio JSON-RPC 2.0). Bilingual digests and comment translations come from [Zeli](https://zeli.app/docs), and HN-wide comment search from the official [HN Algolia API](https://hn.algolia.com/api).
+Hacker News as a local, bilingual (Chinese and English) Markdown briefing: open `today.md`, tick the stories you want to read closely, and their translated comments unfold while the story is kept in `saved.md`. It also lets coding agents check what HN commenters said about a library before recommending it.
 
-## Why pressrun?
+## Start in three steps
 
-1. **A calm, slot-pinned morning edition (`today.md`).** English and Chinese digests are merged into one local SQLite WAL store. Each story's section (Focus, High Controversy, Front Page, Folded) and position are fixed when it first arrives, so hourly score changes never move what you are reading.
-2. **Expand comments with `[x]`; bookmarks persist (`saved.md`).** In any editor (Obsidian, Vim, VS Code, Zed), change `- [ ] 展开社区高赞长评 #hn-{id}` to `[x]`. pressrun fetches curated community comments inline and saves the story to `saved.md`. Unchecking in `today.md` only folds the comments; unchecking in `saved.md` removes the bookmark. Both files are regenerated: only these checkboxes are read back, so keep your own notes in another file.
-3. **A field-report check for coding agents (`pressrun mcp`).** Two focused MCP tools let Claude Code, Cursor or Codex see what HN commenters said about a library or service before recommending it. Every quoted passage names the subject and links to its comment.
+1. **Install** the single binary, [see below](#installation).
+2. **Run** it:
+
+   ```bash
+   pressrun
+   ```
+
+   It writes `~/Briefings/today.md`, then keeps it fresh and responds to ticked boxes. Ctrl-C stops it.
+3. **Tick**: open `today.md` in any editor, change `- [ ] 展开社区高赞长评` to `[x]` **and save**.
+
+Unticking in `today.md` only folds the comments; unticking in `saved.md` removes the bookmark. Both files are regenerated, so keep your own notes in another file.
+
+**A ticked box does nothing?** Check in this order:
+
+1. **Saved?** Only the file on disk counts. If the editor does not reload changed files, reopen it to see the result.
+2. **Is pressrun running?** See `pressrun status`. If not, run `pressrun`; it picks up boxes you already saved.
+3. **Right file?** Only `today.md` and `saved.md` are watched. For an archive file, run `pressrun reconcile --file <path>`.
+4. **Comments ready?** The expanded block says whether the story page or its comments are still missing upstream. Later syncs retry while the box stays ticked, and the comments then appear in `saved.md`.
 
 ## Installation
 
@@ -17,7 +32,7 @@ A single-binary Hacker News **Markdown briefing daemon** (`today.md` + `saved.md
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v0.5.1
+VERSION=v1.0.0
 TARGET=aarch64-apple-darwin   # pick your platform
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -29,29 +44,37 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.1
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.0.0
 ```
 
-## Quick start
+## Keep it running
+
+On macOS one command is enough. It starts at login; run it again after an upgrade to switch to the new version:
 
 ```bash
-pressrun sync --backfill-days 30 --with-radar   # seed 30 days of archives + Show HN / Daily Papers radar
-pressrun status                                 # daemon, archive coverage and upstream poll state
-pressrun audit "rust/tokio" --days 90           # HN comments that name a library (slug or URL works)
-pressrun audit "uv python"                      # ambiguous name? add a qualifier
-pressrun radar --kind show --days 14            # recent Show HN launches
+pressrun service install-launchd
 ```
 
-Daily use: keep `pressrun sync --watch` running ([launchd](#macos-launchd-daemon) on macOS, any process supervisor on Linux), open `today.md`, tick a box **and save**.
+To stop it: `launchctl bootout gui/$(id -u)/local.pressrun.daemon`. On Linux, run `pressrun` under any process supervisor.
 
-**A ticked box does nothing?** Check in this order:
+## For coding agents
 
-1. **Saved?** Only the file on disk counts. If the editor does not reload changed files, reopen it to see the result.
-2. **Daemon running?** See `pressrun status`. Without it, run `pressrun reconcile` after saving.
-3. **Right file?** Only `today.md` and `saved.md` are watched. For an archive file, run `pressrun reconcile --file <path>`.
-4. **Comments ready?** The expanded block says whether the story page or its comments are still missing upstream. Later syncs retry while the box stays ticked, and the comments then appear in `saved.md`.
+```json
+{
+  "mcpServers": {
+    "pressrun": { "command": "pressrun", "args": ["mcp"] }
+  }
+}
+```
 
-## Where files live
+| Tool | Arguments | Returns |
+|---|---|---|
+| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE; further words narrow an ambiguous name, e.g. `neon postgres`), `days` (integer, default 180, 1–3650) | Up to 6 quotes from HN comments that name the subject (local archive + one HN Algolia comment search, cached for an hour), archived stories whose title or domain names it, and related papers. States when a source was unavailable |
+| `hn_recent_radar` | `topic` (string, optional), `kind` (`all` · `show` · `papers` · `ratioed`, default `all`), `days` (integer, default 14, 1–365) | Recent Show HN launches, ratioed threads and Daily Papers (open-source repos first) |
+
+Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand, and they say so when a refresh failed.
+
+## Files and settings
 
 | What | Default path | Override |
 |---|---|---|
@@ -73,17 +96,47 @@ briefings_dir = "~/Obsidian/MyVault/Briefings"
 
 Check boxes in `today.md` or `saved.md` as usual. The `--watch` daemon picks up each save within a second. Files in `archive/` are copies: they are not watched, and a later sync may rewrite them.
 
-## macOS launchd daemon
+<details>
+<summary>All settings and their defaults</summary>
 
-```bash
-pressrun service install-launchd   # writes ~/Library/LaunchAgents/local.pressrun.daemon.plist (absolute paths)
-launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"
-launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
+```toml
+# SQLite WAL store (pressrun.sqlite3) and daemon lock. Linux daemon logs go to <data_dir>/logs;
+# macOS logs go to ~/Library/Logs/pressrun/.
+data_dir = "~/.local/share/pressrun"
+
+# Markdown output: today.md, saved.md and archive/YYYY-MM-DD.md.
+# Point it inside an Obsidian vault to read briefings there, e.g. "~/Obsidian/Vault/Briefings".
+briefings_dir = "~/Briefings"
+
+base_url = "https://zeli.app"
+algolia_base_url = "https://hn.algolia.com"
+algolia_fallback = true            # Let `audit` search HN comments through Algolia
+include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
+user_agent = "pressrun/1.0.0 (+https://zeli.app/docs)"
+mcp_hydration_timeout_ms = 2500
+sync_timeout_ms = 15000
+mature_hours = 36
+backfill_delay_ms = 650            # Polite pause between backfilled dates (skipped for locally sealed dates)
+morning_min_stories = 15
+max_log_bytes = 5242880            # 5 MiB O_APPEND-safe copytruncate cap
+
+[triage]
+focus_keywords = [
+  "rust", "golang", "zig", "s3", "object storage", "sqlite", "postgres",
+  "linux", "kernel", "ebpf", "wasm", "agent", "mcp", "compiler",
+  "filesystem", "self-hosting", "自托管", "内核", "编译器", "存储",
+]
+focus_domains = ["github.com", "arxiv.org", "openwall.com", "lwn.net"]
+fold_keywords = ["happy thanksgiving", "thanksgiving 快乐", "merry christmas"]
+controversy_ratio_threshold = 0.60
+controversy_min_comments = 30
 ```
 
-To remove it: `launchctl bootout gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"`. [`contrib/launchd/`](contrib/launchd/local.pressrun.daemon.plist) has a hand-editable template.
+</details>
 
-## CLI reference
+## All commands
+
+Day to day you only need `pressrun`, which is `pressrun sync --watch`.
 
 Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefings-dir`, `--base-url`, `--user-agent`.
 
@@ -97,23 +150,6 @@ Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefi
 | `prune` | Delete unbookmarked stories, papers, Algolia cache and `archive/*.md` files older than N days | `--keep-days` (90, minimum 7) |
 | `mcp` | Run the MCP server over stdio | `--offline` |
 | `service print-plist` / `install-launchd` | Print or install the macOS LaunchAgent | `--label`, `--bin-path`, `--output`, `--interval-secs` |
-
-## MCP server
-
-```json
-{
-  "mcpServers": {
-    "pressrun": { "command": "pressrun", "args": ["mcp"] }
-  }
-}
-```
-
-| Tool | Arguments | Returns |
-|---|---|---|
-| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE; further words narrow an ambiguous name, e.g. `neon postgres`), `days` (integer, default 180, 1–3650) | Up to 6 quotes from HN comments that name the subject (local archive + one HN Algolia comment search, cached for an hour), archived stories whose title or domain names it, and related papers. States when a source was unavailable |
-| `hn_recent_radar` | `topic` (string, optional), `kind` (`all` · `show` · `papers` · `ratioed`, default `all`), `days` (integer, default 14, 1–365) | Recent Show HN launches, ratioed threads and Daily Papers (open-source repos first) |
-
-Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand, and they say so when a refresh failed.
 
 ## Design
 

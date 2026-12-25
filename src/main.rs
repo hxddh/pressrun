@@ -27,14 +27,20 @@ use pressrun::daemon::{
 };
 use pressrun::db::Store;
 use pressrun::error::{PressrunError, Result};
-use pressrun::launchd::{default_launch_agent_plist_path, render_launchd_plist, LaunchdSpec};
+use pressrun::launchd::{
+    default_launch_agent_plist_path, render_launchd_plist, start_launch_agent, LaunchdSpec,
+};
 use pressrun::mcp::{build_recent_radar_report, serve_mcp_stdio};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "pressrun",
     version,
-    about = "Movable-type Hacker News Markdown digest daemon and Skeptic MCP server"
+    about = "Hacker News briefings in Markdown, plus HN field reports for coding agents",
+    long_about = None,
+    override_usage = "pressrun [OPTIONS] [COMMAND]",
+    after_help = "Run `pressrun` without a command to sync today.md and keep responding to ticked boxes.\n\
+                  More commands, documented in the README: sync, reconcile, radar, prune."
 )]
 struct Cli {
     /// Path to optional TOML config file
@@ -58,12 +64,13 @@ struct Cli {
     user_agent: Option<String>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Sync bilingual digests, write slot-pinned today.md, and optionally watch for checkbox edits
+    #[command(hide = true)]
     Sync {
         /// Sync a specific YYYY-MM-DD archive date instead of rolling latest.md
         #[arg(long, value_parser = parse_iso_date)]
@@ -91,6 +98,7 @@ enum Commands {
     },
 
     /// Reconcile `[x]` checkbox edits in today.md (or `--file`) once and hydrate checked stories
+    #[command(hide = true)]
     Reconcile {
         /// Optional target Markdown file to reconcile (defaults to `today.md`)
         #[arg(long)]
@@ -101,7 +109,7 @@ enum Commands {
         date: Option<String>,
     },
 
-    /// Quote HN comments that name a library or service (mirrors the MCP `hn_skeptic_audit` tool)
+    /// See what HN commenters said about a library or service
     Audit {
         /// Name, domain, repo slug or CVE; add a word when the name is ambiguous (`"uv python"`)
         subject: String,
@@ -116,6 +124,7 @@ enum Commands {
     },
 
     /// Query recent Show HN / ratioed threads / HuggingFace daily papers (mirrors `hn_recent_radar`)
+    #[command(hide = true)]
     Radar {
         /// Optional topic filter
         #[arg(long)]
@@ -134,7 +143,7 @@ enum Commands {
         offline: bool,
     },
 
-    /// Inspect daemon health, SQLite archive coverage, hydration states, bookmarks, and log sizes
+    /// Check that pressrun is running and what it has archived
     #[command(visible_alias = "doctor")]
     Status {
         /// Output machine-readable JSON diagnostics
@@ -143,24 +152,39 @@ enum Commands {
     },
 
     /// Prune cold unbookmarked stories, papers, and stale Algolia cache older than `--keep-days`
+    #[command(hide = true)]
     Prune {
         /// Retain at least the past N days of unbookmarked archives (minimum 7 days; bookmarked items are kept forever)
         #[arg(long, default_value_t = 90)]
         keep_days: u32,
     },
 
-    /// Start the JSON-RPC 2.0 MCP server over stdio (supports both NDJSON and Content-Length framing)
+    /// Serve the two MCP tools to a coding agent over stdio
     Mcp {
         /// Never touch the network inside MCP tools (local archive and cached searches only)
         #[arg(long)]
         offline: bool,
     },
 
-    /// Generate or install a macOS `launchd` LaunchAgent plist with resolved absolute paths
+    /// Keep pressrun running in the background on macOS (`launchd`)
     Service {
         #[command(subcommand)]
         action: ServiceAction,
     },
+}
+
+impl Commands {
+    /// What a bare `pressrun` does: `sync --watch`.
+    fn everyday() -> Self {
+        Self::Sync {
+            date: None,
+            backfill_days: 0,
+            with_radar: false,
+            force: false,
+            watch: true,
+            interval_secs: 3600,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -184,7 +208,7 @@ enum ServiceAction {
         with_radar: bool,
     },
 
-    /// Write the LaunchAgent `.plist` to `~/Library/LaunchAgents/<label>.plist` (or `--output`)
+    /// Write the LaunchAgent `.plist` and (re)start it; with `--output`, only write the file
     InstallLaunchd {
         /// Reverse-DNS launchd label
         #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
@@ -243,13 +267,26 @@ fn run() -> Result<()> {
     }
     cfg.validate_user_agent()?;
 
-    if let Commands::Service { action } = cli.command {
-        return handle_service_command(action, &cfg, cfg_file_opt);
-    }
+    let command = match cli.command {
+        Some(Commands::Service { action }) => {
+            return handle_service_command(action, &cfg, cfg_file_opt);
+        }
+        Some(command) => command,
+        None => {
+            if probe_active_daemon_pid(&cfg.daemon_lock_path()).is_some() {
+                eprintln!(
+                    "[{APP_NAME}] already running; open {}",
+                    cfg.today_md_path().display()
+                );
+                return Ok(());
+            }
+            Commands::everyday()
+        }
+    };
 
     let mut store = Store::open(&cfg.db_path())?;
 
-    match cli.command {
+    match command {
         Commands::Sync {
             date,
             backfill_days,
@@ -606,6 +643,7 @@ fn handle_service_command(
             fs::create_dir_all(&briefings_dir)?;
             fs::create_dir_all(&log_dir)?;
 
+            let only_write = output.is_some() || !cfg!(target_os = "macos");
             let dest = output
                 .map(|o| absolutize_path(&o))
                 .unwrap_or_else(|| default_launch_agent_plist_path(&label));
@@ -624,10 +662,19 @@ fn handle_service_command(
             atomic_write_if_changed(&dest, &plist_xml, &mut guard)?;
 
             eprintln!("[{APP_NAME}] wrote LaunchAgent plist to {}", dest.display());
-            eprintln!("Load & start on macOS:");
-            eprintln!("  launchctl bootstrap gui/$(id -u) \"{}\"", dest.display());
-            eprintln!("  launchctl kickstart -k gui/$(id -u)/{label}");
-            eprintln!("Unload:");
+            if only_write {
+                eprintln!("Start it on macOS:");
+                eprintln!("  launchctl bootstrap gui/$(id -u) \"{}\"", dest.display());
+            } else {
+                start_launch_agent(&label, &dest, Duration::from_millis(500), |args| {
+                    std::process::Command::new("launchctl").args(args).output()
+                })?;
+                eprintln!(
+                    "[{APP_NAME}] running in the background; open {}",
+                    cfg.today_md_path().display()
+                );
+            }
+            eprintln!("Stop it:");
             eprintln!("  launchctl bootout gui/$(id -u) \"{}\"", dest.display());
         }
     }
@@ -848,6 +895,10 @@ fn run_watch_loop(
 
     let today_path = cfg.today_md_path();
     let saved_path = cfg.saved_md_path();
+    eprintln!(
+        "[{APP_NAME} watch] tick a box in {} and save; Ctrl-C stops",
+        today_path.display()
+    );
 
     loop {
         if is_shutdown_requested() {
