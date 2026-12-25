@@ -4,7 +4,7 @@
   Example macOS LaunchAgent for the pressrun background daemon (sync + watch).
 
   Recommended: let pressrun generate this file with your real, absolute paths:
-      pressrun service install-launchd        # writes ~/Library/LaunchAgents/local.pressrun.daemon.plist
+      pressrun service install-launchd        # writes the file and starts the daemon
       pressrun service print-plist            # or print it to stdout to review first
 
   To use this template by hand, replace every /Users/<you> with your home directory

@@ -1,8 +1,8 @@
 [package]
 name = "pressrun"
-version = "0.5.1"
+version = "1.0.0"
 edition = "2021"
-description = "Movable-type Hacker News Markdown digest daemon and Skeptic MCP server"
+description = "Hacker News briefings in Markdown, plus HN field reports for coding agents"
 license = "MIT"
 repository = "https://github.com/hxddh/pressrun"
 readme = "README.md"

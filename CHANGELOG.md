@@ -4,6 +4,22 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-25
+
+Easier to start, with less to learn. Briefings, bookmarks, the MCP tools and the database are
+unchanged, and every existing command, flag and config key still works.
+
+### Changed
+
+- **`pressrun` without a command now runs `sync --watch`**: it writes `today.md` and keeps responding
+  to ticked boxes. It used to print the help, which is still at `pressrun --help`. If pressrun is
+  already running, it says so and exits.
+- **`service install-launchd` starts the daemon** on macOS, or restarts it after an upgrade. It used
+  to print the `launchctl` commands to run. With `--output` it still only writes the file.
+- `--help` lists `audit`, `status`, `mcp` and `service`, and names the other commands below them.
+- `config.example.toml` holds the two settings most people change. The README lists all of them.
+- The READMEs start with install, run, tick.
+
 ## [0.5.1] - 2026-12-24
 
 Makes it clear why a ticked box or a radar query shows nothing. No new dependencies, subcommands,

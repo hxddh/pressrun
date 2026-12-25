@@ -8,7 +8,7 @@ use crate::error::{PressrunError, Result};
 pub const APP_NAME: &str = "pressrun";
 pub const DEFAULT_BASE_URL: &str = "https://zeli.app";
 pub const DEFAULT_ALGOLIA_URL: &str = "https://hn.algolia.com";
-pub const DEFAULT_USER_AGENT: &str = "pressrun/0.5.1 (+https://zeli.app/docs)";
+pub const DEFAULT_USER_AGENT: &str = "pressrun/1.0.0 (+https://zeli.app/docs)";
 pub const DEFAULT_LAUNCHD_LABEL: &str = "local.pressrun.daemon";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,7 +193,7 @@ impl AppConfig {
             && (ua.contains("Chrome/") || ua.contains("Firefox/") || ua.contains("Safari/"));
         if looks_like_spoofed_browser {
             return Err(PressrunError::Config(
-                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/0.5.1'".into(),
+                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/1.0.0'".into(),
             ));
         }
         Ok(())

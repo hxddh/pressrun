@@ -24,6 +24,8 @@ closed port `127.0.0.1:9`. CLI behaviour is tested by spawning `env!("CARGO_BIN_
   `std::thread::scope` for parallel fetches.
 - **Zero heavy dependencies.** Do not add crates; the 11 in `Cargo.toml` are the whole budget.
 - **Keep the surface small.** No new subcommands, MCP tools or config keys. The answer is usually no.
+  A bare `pressrun` is the everyday command (`sync --watch`). `--help` lists only `audit`, `status`,
+  `mcp` and `service`, and `config.example.toml` only two keys; the rest is in the README reference.
 - **Two-table isolation.** `stories` (and its FTS5 index) holds only Zeli data. Algolia results
   live only in `algolia_cache` as JSON bundles. Never write placeholder Algolia rows into `stories`.
 - **Slots are pinned.** `first_seen_date`, `edition_slot` and `pinned_bucket` are set once. Slot `0`

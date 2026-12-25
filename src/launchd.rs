@@ -1,6 +1,11 @@
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::thread;
+use std::time::Duration;
 
 use crate::config::default_home_dir;
+use crate::error::{PressrunError, Result};
 
 #[derive(Debug, Clone)]
 pub struct LaunchdSpec {
@@ -103,6 +108,37 @@ pub fn render_launchd_plist(spec: &LaunchdSpec) -> String {
         stdout_log = xml_escape(&stdout_log.to_string_lossy()),
         stderr_log = xml_escape(&stderr_log.to_string_lossy()),
     )
+}
+
+/// Loads the LaunchAgent, replacing a loaded one with the same label. `launchctl` runs the command.
+///
+/// `bootout` returns before the old daemon is gone, and `bootstrap` fails until then, so it is
+/// retried. `RunAtLoad` starts the daemon.
+pub fn start_launch_agent(
+    label: &str,
+    plist_path: &Path,
+    pause: Duration,
+    mut launchctl: impl FnMut(&[&str]) -> io::Result<Output>,
+) -> Result<()> {
+    const ATTEMPTS: u32 = 20;
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let plist = plist_path.to_string_lossy();
+    // Fails when the agent is not loaded yet, which is fine.
+    launchctl(&["bootout", &format!("{domain}/{label}")])?;
+    let mut reason = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(pause);
+        }
+        let out = launchctl(&["bootstrap", &domain, &plist])?;
+        if out.status.success() {
+            return Ok(());
+        }
+        reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    Err(PressrunError::Config(format!(
+        "wrote {plist}, but launchctl could not start it: {reason}"
+    )))
 }
 
 fn xml_escape(input: &str) -> String {

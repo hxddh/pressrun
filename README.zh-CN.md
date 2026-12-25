@@ -2,13 +2,28 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-单二进制的 Hacker News **本地“活字晨报”守护进程**（`today.md` + `saved.md`）与 **社区评价核查 MCP Server**（stdio JSON-RPC 2.0）。双语日报与评论译文来自 [Zeli](https://zeli.app/zh/docs)，全站评论检索来自官方 [HN Algolia API](https://hn.algolia.com/api)。
+把 Hacker News 变成本地的双语 Markdown 晨报：打开 `today.md`，勾选想细读的帖子，评论译文就会展开，帖子同时收进 `saved.md`。它还能让 AI 编程助手在推荐某个库之前，先查查 HN 用户怎么说。
 
-## 为什么用 pressrun？
+## 三步开始
 
-1. **定版晨报（`today.md`），阅读位置不乱跳。** 英文与中文日报按 HN `item_id` 合并进同一个本地 SQLite WAL 库。每篇帖子在首次入库时就固定栏目（焦点深读 / 社区激辩 / 全榜定版 / 折叠快讯）和顺位，之后整点刷新只更新分数和热度徽章，不会打乱阅读位置。
-2. **用 `[x]` 展开长评，收藏长期保留（`saved.md`）。** 在 Obsidian、Vim、VS Code、Zed 等任意编辑器里，把 `- [ ] 展开社区高赞长评 #hn-{id}` 改成 `[x]` 并保存，pressrun 就会拉取精选长评译文展开，同时把该帖存进 `saved.md`。在 `today.md` 改回 `[ ]` 只是收起评论；在 `saved.md` 改回 `[ ]` 才会移出收藏。这两个文件都会自动重写，只识别这些复选框，自己的批注请写在别的文件里。
-3. **给 Coding Agent 的踩坑核查（`pressrun mcp`）。** 两个专注的 MCP 工具，让 Claude Code、Cursor、Codex 在推荐某个库或服务之前，先看看 HN 评论怎么说。每条引文都点名了查询对象，并附原评论链接。
+1. **安装**：见[下文](#安装)，只有一个文件。
+2. **运行**：
+
+   ```bash
+   pressrun
+   ```
+
+   它会写好 `~/Briefings/today.md`，并持续更新、响应勾选。按 Ctrl-C 停止。
+3. **勾选**：用任意编辑器打开 `today.md`，把 `- [ ] 展开社区高赞长评` 改成 `[x]` **并保存**。
+
+在 `today.md` 取消勾选只是收起评论，在 `saved.md` 取消勾选才会移出收藏。这两个文件会自动重写，自己的批注请写在别的文件里。
+
+**勾选后没反应？** 按这个顺序排查：
+
+1. **保存了吗？** 只以磁盘上的文件为准。编辑器如果不会自动重新加载，请重新打开文件查看结果。
+2. **pressrun 在运行吗？** 用 `pressrun status` 查看。没有运行就执行 `pressrun`，它会补上已保存的勾选。
+3. **文件对吗？** 只监听 `today.md` 和 `saved.md`。归档文件请执行 `pressrun reconcile --file <路径>`。
+4. **评论就绪了吗？** 展开块会说明是详情页还没取到，还是暂无评论译文。保持勾选，后续同步会重试，补到的评论会出现在 `saved.md`。
 
 ## 安装
 
@@ -17,7 +32,7 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-VERSION=v0.5.1
+VERSION=v1.0.0
 TARGET=aarch64-apple-darwin   # 按你的平台选择
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -29,29 +44,37 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v0.5.1
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.0.0
 ```
 
-## 快速上手
+## 后台常驻
+
+macOS 上一条命令即可，登录后自动运行；升级后再执行一次就会换上新版本：
 
 ```bash
-pressrun sync --backfill-days 30 --with-radar   # 回填最近 30 天双语归档，并同步 Show HN / 每日论文雷达
-pressrun status                                 # 守护进程、归档覆盖与上游轮询状态
-pressrun audit "rust/tokio" --days 90           # 查找点名某个库的 HN 评论（支持 slug、URL）
-pressrun audit "uv python"                      # 名字有歧义时，加一个限定词
-pressrun radar --kind show --days 14            # 近期 Show HN 新项目
+pressrun service install-launchd
 ```
 
-日常使用：让 `pressrun sync --watch` 常驻（macOS 用 [launchd](#macos-launchd-后台常驻)，Linux 用任意进程管理器），打开 `today.md`，勾选复选框**并保存**。
+停止：`launchctl bootout gui/$(id -u)/local.pressrun.daemon`。Linux 上用任意进程管理器运行 `pressrun`。
 
-**勾选后没反应？** 按这个顺序排查：
+## 给 AI 编程助手用
 
-1. **保存了吗？** 只以磁盘上的文件为准。编辑器如果不会自动重新加载，请重新打开文件查看结果。
-2. **守护进程在运行吗？** 用 `pressrun status` 查看。没有运行时，保存后手动执行 `pressrun reconcile`。
-3. **文件对吗？** 只监听 `today.md` 和 `saved.md`。归档文件请执行 `pressrun reconcile --file <路径>`。
-4. **评论就绪了吗？** 展开块会说明是详情页还没取到，还是暂无评论译文。保持勾选，后续同步会重试，补到的评论会出现在 `saved.md`。
+```json
+{
+  "mcpServers": {
+    "pressrun": { "command": "pressrun", "args": ["mcp"] }
+  }
+}
+```
 
-## 文件位置
+| 工具 | 参数 | 返回内容 |
+|---|---|---|
+| `hn_skeptic_audit` | `subject`（字符串，必填；名称、slug、`http(s)://` URL 或 CVE；名字有歧义时可追加限定词，如 `neon postgres`），`days`（整数，默认 180，范围 1–3650） | 最多 6 条点名该对象的 HN 评论引文（本地归档 + 一次 HN Algolia 评论检索，缓存 1 小时）、标题或域名点名它的归档帖子，以及关联论文；某个来源不可用时会明确说明 |
+| `hn_recent_radar` | `topic`（字符串，可选），`kind`（`all` · `show` · `papers` · `ratioed`，默认 `all`），`days`（整数，默认 14，范围 1–365） | 近期 Show HN 新项目、高争议讨论与每日论文（优先列出开源仓库） |
+
+两个工具都返回 Markdown。除非以 `pressrun mcp --offline` 运行，缺失或过期的数据会按需从上游拉取；刷新失败时会在结果里注明。
+
+## 文件与配置
 
 | 内容 | 默认路径 | 覆盖方式 |
 |---|---|---|
@@ -73,17 +96,47 @@ briefings_dir = "~/Obsidian/MyVault/Briefings"
 
 照常在 `today.md` 或 `saved.md` 里勾选复选框即可，`--watch` 守护进程会在一秒内响应每次保存。`archive/` 里的文件是副本：不会被监听，之后的同步也可能重写它们。
 
-## macOS launchd 后台常驻
+<details>
+<summary>全部配置项与默认值</summary>
 
-```bash
-pressrun service install-launchd   # 写入 ~/Library/LaunchAgents/local.pressrun.daemon.plist（均为绝对路径）
-launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"
-launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
+```toml
+# SQLite WAL store (pressrun.sqlite3) and daemon lock. Linux daemon logs go to <data_dir>/logs;
+# macOS logs go to ~/Library/Logs/pressrun/.
+data_dir = "~/.local/share/pressrun"
+
+# Markdown output: today.md, saved.md and archive/YYYY-MM-DD.md.
+# Point it inside an Obsidian vault to read briefings there, e.g. "~/Obsidian/Vault/Briefings".
+briefings_dir = "~/Briefings"
+
+base_url = "https://zeli.app"
+algolia_base_url = "https://hn.algolia.com"
+algolia_fallback = true            # Let `audit` search HN comments through Algolia
+include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
+user_agent = "pressrun/1.0.0 (+https://zeli.app/docs)"
+mcp_hydration_timeout_ms = 2500
+sync_timeout_ms = 15000
+mature_hours = 36
+backfill_delay_ms = 650            # Polite pause between backfilled dates (skipped for locally sealed dates)
+morning_min_stories = 15
+max_log_bytes = 5242880            # 5 MiB O_APPEND-safe copytruncate cap
+
+[triage]
+focus_keywords = [
+  "rust", "golang", "zig", "s3", "object storage", "sqlite", "postgres",
+  "linux", "kernel", "ebpf", "wasm", "agent", "mcp", "compiler",
+  "filesystem", "self-hosting", "自托管", "内核", "编译器", "存储",
+]
+focus_domains = ["github.com", "arxiv.org", "openwall.com", "lwn.net"]
+fold_keywords = ["happy thanksgiving", "thanksgiving 快乐", "merry christmas"]
+controversy_ratio_threshold = 0.60
+controversy_min_comments = 30
 ```
 
-卸载：`launchctl bootout gui/$(id -u) "$HOME/Library/LaunchAgents/local.pressrun.daemon.plist"`。[`contrib/launchd/`](contrib/launchd/local.pressrun.daemon.plist) 里有可手动编辑的模板。
+</details>
 
-## 命令速查
+## 全部命令
+
+日常只需要 `pressrun`，它等同于 `pressrun sync --watch`。
 
 全局参数（所有子命令都可用）：`--config`、`--data-dir`、`--briefings-dir`、`--base-url`、`--user-agent`。
 
@@ -97,23 +150,6 @@ launchctl kickstart -k gui/$(id -u)/local.pressrun.daemon
 | `prune` | 删除 N 天前未收藏的帖子、论文、Algolia 缓存与 `archive/*.md` 文件 | `--keep-days`（90，最少 7） |
 | `mcp` | 以 stdio 方式运行 MCP Server | `--offline` |
 | `service print-plist` / `install-launchd` | 打印或安装 macOS LaunchAgent | `--label`、`--bin-path`、`--output`、`--interval-secs` |
-
-## MCP 配置
-
-```json
-{
-  "mcpServers": {
-    "pressrun": { "command": "pressrun", "args": ["mcp"] }
-  }
-}
-```
-
-| 工具 | 参数 | 返回内容 |
-|---|---|---|
-| `hn_skeptic_audit` | `subject`（字符串，必填；名称、slug、`http(s)://` URL 或 CVE；名字有歧义时可追加限定词，如 `neon postgres`），`days`（整数，默认 180，范围 1–3650） | 最多 6 条点名该对象的 HN 评论引文（本地归档 + 一次 HN Algolia 评论检索，缓存 1 小时）、标题或域名点名它的归档帖子，以及关联论文；某个来源不可用时会明确说明 |
-| `hn_recent_radar` | `topic`（字符串，可选），`kind`（`all` · `show` · `papers` · `ratioed`，默认 `all`），`days`（整数，默认 14，范围 1–365） | 近期 Show HN 新项目、高争议讨论与每日论文（优先列出开源仓库） |
-
-两个工具都返回 Markdown。除非以 `pressrun mcp --offline` 运行，缺失或过期的数据会按需从上游拉取；刷新失败时会在结果里注明。
 
 ## 设计取舍
 
