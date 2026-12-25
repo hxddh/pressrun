@@ -4,7 +4,7 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - Unreleased
+## [1.0.0] - 2026-12-25
 
 Easier to start, with less to learn. Briefings, bookmarks, the MCP tools and the database are
 unchanged, and every existing command, flag and config key still works.
