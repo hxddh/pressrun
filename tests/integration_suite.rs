@@ -49,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/1.0.0 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/1.1.0 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -3602,38 +3602,6 @@ fn v051_stories_without_comments_do_not_starve_older_checked_ones() {
 }
 
 #[test]
-fn v051_archive_files_say_they_are_not_watched() {
-    let tmp = TempDir::new().unwrap();
-    let cfg = test_config(&tmp, "http://127.0.0.1:9");
-    let store = Store::open(&cfg.db_path()).unwrap();
-    let day = days_ago(3);
-    store
-        .ingest_digest_entries(
-            &day,
-            "zh",
-            &[entry(1, 1, "一", "甲")],
-            1,
-            Utc::now().timestamp(),
-        )
-        .unwrap();
-    let stories = ensure_buckets_pinned(&store, &day, &cfg.triage).unwrap();
-    let today_md = render_briefing_markdown(&day, &stories, &cfg.triage, &cfg.base_url);
-    assert!(today_md.contains("保存后才生效") && !today_md.contains("归档副本"));
-
-    // The manual path the note recommends works and keeps the note.
-    let path = cfg.archive_md_path(&day);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, today_md.replace("- [ ]", "- [x]")).unwrap();
-    let mut guard = SelfWriteGuard::new();
-    reconcile_briefing_file(&store, None, &cfg, &day, &path, &mut guard).unwrap();
-    let archived = fs::read_to_string(&path).unwrap();
-    assert!(archived.contains("pressrun reconcile --file"), "{archived}");
-    assert!(!archived.contains("只识别 `today.md`"), "{archived}");
-    assert!(archived.contains("- [x] 展开社区高赞长评 #hn-1"));
-    assert!(store.get_story(1).unwrap().unwrap().bookmarked);
-}
-
-#[test]
 fn v051_failed_archive_write_is_repaired_by_the_next_sync() {
     let yesterday = days_ago(1);
     let (addr, handle) = spawn_route_server(vec![
@@ -3880,4 +3848,161 @@ fn v100_install_launchd_replaces_the_running_agent() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && dest.exists(), "{stderr}");
     assert!(!stderr.contains("running in the background"), "{stderr}");
+}
+
+/// Seeds a past day with two stories and writes its archive file, as a sync would.
+fn seed_edition(cfg: &AppConfig, store: &Store, age: i64, ids: [i64; 2]) -> (String, PathBuf) {
+    let day = days_ago(age);
+    let now_ts = Utc::now().timestamp();
+    let entries = [entry(ids[0], 1, "一", "甲"), entry(ids[1], 2, "二", "乙")];
+    store
+        .ingest_digest_entries(&day, "zh", &entries, 1, now_ts)
+        .unwrap();
+    let stories = ensure_buckets_pinned(store, &day, &cfg.triage).unwrap();
+    let path = cfg.archive_md_path(&day);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let md = render_briefing_markdown(&day, &stories, &cfg.triage, &cfg.base_url);
+    fs::write(&path, md).unwrap();
+    (day, path)
+}
+
+fn toggle(path: &Path, id: i64, from: &str, to: &str) {
+    let md = fs::read_to_string(path).unwrap();
+    let (old, new) = (
+        format!("- [{from}] 展开社区高赞长评 #hn-{id}\n"),
+        format!("- [{to}] 展开社区高赞长评 #hn-{id}\n"),
+    );
+    assert!(md.contains(&old), "{md}");
+    fs::write(path, md.replace(&old, &new)).unwrap();
+}
+
+#[test]
+fn v110_running_pressrun_picks_up_archive_ticks() {
+    let tmp = TempDir::new().unwrap();
+    let today = days_ago(0);
+    let (addr, handle) =
+        spawn_route_server(vec![("/digest/latest.md".into(), digest_md(&today, &[81]))]);
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let (yesterday, archive) = seed_edition(&cfg, &store, 1, [71, 72]);
+    // Ticked before pressrun starts, in an edition too old to be fetched and rewritten anyway.
+    let (_, older) = seed_edition(&cfg, &store, 10, [61, 62]);
+    toggle(&older, 61, " ", "x");
+
+    let saved = |id: &str| {
+        fs::read_to_string(cfg.saved_md_path()).is_ok_and(|s| s.contains(&format!("#hn-{id}")))
+    };
+    let mut ticked = false;
+    let log = run_bare_until(&tmp, &cfg_path, || {
+        if !ticked && cfg.today_md_path().exists() && saved("61") {
+            // Give the watcher a moment, then tick while it runs.
+            thread::sleep(Duration::from_millis(500));
+            toggle(&archive, 72, " ", "x");
+            ticked = true;
+        }
+        ticked && saved("72")
+    });
+    assert!(saved("61") && saved("72"), "{log}");
+    for path in [&older, &archive] {
+        let md = fs::read_to_string(path).unwrap();
+        assert_eq!(md.matches("<details open>").count(), 1, "{md}");
+    }
+    let today_md = fs::read_to_string(cfg.today_md_path()).unwrap();
+    assert!(
+        today_md.contains(&format!("[{yesterday}](archive/{yesterday}.md)")),
+        "{today_md}"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn v110_lagging_copies_never_undo_a_tick() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let (yesterday, archive) = seed_edition(&cfg, &store, 1, [71, 72]);
+    let today_path = cfg.today_md_path();
+    let today = days_ago(0);
+    // `today.md` carries yesterday over, so both files show the same stories.
+    fs::write(
+        &today_path,
+        pressrun::briefing::render_today(&store, &cfg, &today, &[]).unwrap(),
+    )
+    .unwrap();
+    // A fresh guard each time: separate `pressrun reconcile` runs share no memory.
+    let reconcile = |path: &Path, date: &str| {
+        reconcile_briefing_file(&store, None, &cfg, date, path, &mut SelfWriteGuard::new()).unwrap()
+    };
+    let checked = |id: i64| store.get_story(id).unwrap().unwrap().user_checked;
+
+    toggle(&today_path, 71, " ", "x");
+    reconcile(&today_path, &today);
+    toggle(&archive, 72, " ", "x"); // still shows an empty box for 71
+    reconcile(&archive, &yesterday);
+    assert!(checked(71) && checked(72));
+    reconcile(&today_path, &today); // held an empty box for 72 until now
+    assert!(checked(71) && checked(72));
+
+    // Unticking works from either file, and the other one does not tick it again.
+    toggle(&archive, 71, "x", " ");
+    reconcile(&archive, &yesterday);
+    assert!(!checked(71) && checked(72));
+    reconcile(&today_path, &today);
+    assert!(!checked(71) && checked(72));
+    assert!(store.get_story(71).unwrap().unwrap().bookmarked);
+}
+
+#[test]
+fn v110_refreshing_an_archive_keeps_its_ticks() {
+    let yesterday = days_ago(1);
+    let (addr, handle) = spawn_route_server(vec![
+        (
+            format!("/digest/{yesterday}.md"),
+            digest_md(&yesterday, &[71, 72]),
+        ),
+        ("/digest/latest.md".into(), digest_md(&days_ago(0), &[81])),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    let (_, archive) = seed_edition(&cfg, &Store::open(&cfg.db_path()).unwrap(), 1, [71, 72]);
+    toggle(&archive, 72, " ", "x");
+    // Yesterday has not been fetched since it closed, so this sync rewrites its file.
+    let out = run_cli(&tmp, &cfg_path, &["sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = fs::read_to_string(&archive).unwrap();
+    assert!(md.contains("Story 72"), "rewritten: {md}");
+    assert!(md.contains("- [x] 展开社区高赞长评 #hn-72"), "{md}");
+    assert!(fs::read_to_string(cfg.saved_md_path())
+        .unwrap()
+        .contains("#hn-72"));
+    handle.join().unwrap();
+}
+
+#[test]
+fn v110_first_run_offline_and_misspelt_settings_are_reported_plainly() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, "http://127.0.0.1:9", 0);
+    assert!(run_cli(&tmp, &cfg_path, &["status"]).stderr.is_empty());
+    let toml = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        format!("breifings_dir = \"x\"\n{toml}\n[triage]\nfocus_keyword = [\"x\"]\n"),
+    )
+    .unwrap();
+    // Without today.md there is nothing to tick yet.
+    let started = std::time::Instant::now();
+    let log = run_bare_until(&tmp, &cfg_path, || {
+        started.elapsed() > Duration::from_secs(3)
+    });
+    assert!(log.contains("initial sync deferred"), "{log}");
+    assert!(!log.contains("tick a box"), "{log}");
+    for key in ["`breifings_dir`", "`triage.focus_keyword`"] {
+        assert!(log.contains(&format!("unknown setting {key}")), "{log}");
+    }
 }

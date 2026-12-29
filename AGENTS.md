@@ -33,7 +33,9 @@ closed port `127.0.0.1:9`. CLI behaviour is tested by spawning `env!("CARGO_BIN_
 - **Quotes name the subject.** `audit` never prints an excerpt that does not contain the subject's
   name, and always states which sources it could not reach.
 - **Checkbox semantics.** `today.md` `[x]` sets `user_checked` and bookmarks only on the 0 → 1
-  transition. Only `saved.md` clears `bookmarked`. `SelfWriteGuard` stops the watcher from looping
+  transition, and so does `archive/*.md`. Both hold copies of the same stories, so only a box that
+  disagrees with its expanded block is an edit (`parse_checkbox_edits`). Only `saved.md` clears
+  `bookmarked`. `SelfWriteGuard` stops the watcher from looping
   on pressrun's own writes. Re-read the file right before rewriting it: users tick boxes while
   pressrun waits for the network.
 

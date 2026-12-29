@@ -1,6 +1,6 @@
 [package]
 name = "pressrun"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Hacker News briefings in Markdown, plus HN field reports for coding agents"
 license = "MIT"

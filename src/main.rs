@@ -14,16 +14,16 @@ use pressrun::audit::build_skeptic_audit_report;
 use pressrun::briefing::{
     atomic_write_if_changed, ensure_buckets_pinned, force_redraw_briefing_file,
     hydrate_pending_checked_stories, ingest_briefing_checkboxes_only, is_saved_ledger_path,
-    load_morning_carryover, parse_briefing_header_date, previous_date_str, prune_archive_files,
+    parse_briefing_header_date, previous_date_str, prune_archive_files, reconcile_archive_edits,
     reconcile_briefing_file, reconcile_saved_bookmarks_at, reconcile_saved_bookmarks_file,
-    render_archive_markdown, render_briefing_full, SelfWriteGuard,
+    render_briefing_markdown, render_today, SelfWriteGuard,
 };
 use pressrun::client::ZeliClient;
 use pressrun::config::{absolutize_path, expand_tilde, AppConfig, APP_NAME, DEFAULT_LAUNCHD_LABEL};
 use pressrun::daemon::{
     ensure_stdio_append_mode, fold_briefing_events, install_shutdown_signal_handlers,
-    is_shutdown_requested, probe_active_daemon_pid, rotate_logs_if_needed, DaemonLock,
-    SyncScheduler,
+    is_shutdown_requested, probe_active_daemon_pid, rotate_logs_if_needed, touches_archive,
+    DaemonLock, SyncScheduler,
 };
 use pressrun::db::Store;
 use pressrun::error::{PressrunError, Result};
@@ -720,7 +720,7 @@ fn run_backfill(
         let _ = ingest_briefing_checkboxes_only(store, None, cfg, &archive_path, guard)?;
         let stories = ensure_buckets_pinned(store, &d, &cfg.triage)?;
         if !stories.is_empty() {
-            let md = render_archive_markdown(&d, &stories, &cfg.triage, &cfg.base_url);
+            let md = render_briefing_markdown(&d, &stories, &cfg.triage, &cfg.base_url);
             atomic_write_if_changed(&archive_path, &md, guard)?;
         }
         if !cached && cfg.backfill_delay_ms > 0 && offset < days && !is_shutdown_requested() {
@@ -742,6 +742,9 @@ fn sync_and_render_once(
     let today_path = cfg.today_md_path();
     let before_sync = fs::read_to_string(&today_path).ok();
     let _ = ingest_briefing_checkboxes_only(store, Some(client), cfg, &today_path, guard)?;
+    if let Err(e) = reconcile_archive_edits(store, Some(client), cfg, guard) {
+        eprintln!("[{APP_NAME}] archive reconcile warning: {e}");
+    }
 
     // Close finished days first, so their stories are archived under their own date before the
     // rolling 24-hour `latest.md` could claim them for today.
@@ -790,32 +793,7 @@ fn sync_and_render_once(
     }
     let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
     let stories = ensure_buckets_pinned(store, &resolved_date, &cfg.triage)?;
-    let carryover = load_morning_carryover(store, cfg, &resolved_date, &stories)?;
-    let papers = if cfg.include_papers_in_briefing {
-        store.list_papers_for_date(&resolved_date, 8)?
-    } else {
-        Vec::new()
-    };
-    let today_md = match carryover {
-        Some((ref prev_d, ref prev_list)) => render_briefing_full(
-            &resolved_date,
-            &stories,
-            Some(prev_d.as_str()),
-            prev_list,
-            &papers,
-            &cfg.triage,
-            &cfg.base_url,
-        ),
-        None => render_briefing_full(
-            &resolved_date,
-            &stories,
-            None,
-            &[],
-            &papers,
-            &cfg.triage,
-            &cfg.base_url,
-        ),
-    };
+    let today_md = render_today(store, cfg, &resolved_date, &stories)?;
     atomic_write_if_changed(&today_path, &today_md, guard)?;
 
     write_archive_file(store, cfg, &resolved_date, guard)?;
@@ -828,10 +806,13 @@ fn write_archive_file(
     date: &str,
     guard: &mut SelfWriteGuard,
 ) -> Result<()> {
+    let path = cfg.archive_md_path(date);
+    // Keep boxes ticked while the network was busy.
+    let _ = ingest_briefing_checkboxes_only(store, None, cfg, &path, guard)?;
     let stories = ensure_buckets_pinned(store, date, &cfg.triage)?;
     if !stories.is_empty() {
-        let md = render_archive_markdown(date, &stories, &cfg.triage, &cfg.base_url);
-        atomic_write_if_changed(&cfg.archive_md_path(date), &md, guard)?;
+        let md = render_briefing_markdown(date, &stories, &cfg.triage, &cfg.base_url);
+        atomic_write_if_changed(&path, &md, guard)?;
     }
     Ok(())
 }
@@ -889,18 +870,26 @@ fn run_watch_loop(
     })
     .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
 
-    watcher
-        .watch(&cfg.briefings_dir, RecursiveMode::NonRecursive)
-        .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
+    let archive_dir = cfg.briefings_dir.join("archive");
+    fs::create_dir_all(&archive_dir)?;
+    for dir in [&cfg.briefings_dir, &archive_dir] {
+        watcher
+            .watch(dir, RecursiveMode::NonRecursive)
+            .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
+    }
 
     let today_path = cfg.today_md_path();
     let saved_path = cfg.saved_md_path();
-    eprintln!(
-        "[{APP_NAME} watch] tick a box in {} and save; Ctrl-C stops",
-        today_path.display()
-    );
+    let mut invited = false;
 
     loop {
+        if !invited && today_path.exists() {
+            invited = true;
+            eprintln!(
+                "[{APP_NAME} watch] tick a box in {} and save; Ctrl-C stops",
+                today_path.display()
+            );
+        }
         if is_shutdown_requested() {
             store.checkpoint_wal();
             eprintln!("[{APP_NAME} watch] shutdown signal received; WAL checkpointed cleanly");
@@ -909,7 +898,9 @@ fn run_watch_loop(
 
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(event)) => {
-                if fold_briefing_events([&event], &today_path, &saved_path) != (false, false) {
+                if touches_archive(&event)
+                    || fold_briefing_events([&event], &today_path, &saved_path) != (false, false)
+                {
                     // Debounce, but classify every queued event: a `saved.md` edit right behind a
                     // `today.md` event must not be drained away unseen.
                     thread::sleep(Duration::from_millis(60));
@@ -924,6 +915,15 @@ fn run_watch_loop(
                             Ok(changed) => bookmarks_changed = changed,
                             Err(e) => {
                                 eprintln!("[{APP_NAME} watch] saved.md reconcile warning: {e}")
+                            }
+                        }
+                    }
+                    if batch.iter().any(touches_archive) {
+                        match reconcile_archive_edits(store, Some(client), cfg, guard) {
+                            // The same story may be in today.md's carryover.
+                            Ok(edited) => bookmarks_changed |= edited > 0,
+                            Err(e) => {
+                                eprintln!("[{APP_NAME} watch] archive reconcile warning: {e}")
                             }
                         }
                     }

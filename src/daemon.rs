@@ -308,6 +308,16 @@ pub fn is_relevant_briefing_event(event: &Event, watched_file: &Path) -> bool {
         .any(|p| p == watched_file || (target_name.is_some() && p.file_name() == target_name))
 }
 
+/// True when an event may carry an edit of a file in `archive/`.
+pub fn touches_archive(event: &Event) -> bool {
+    !matches!(event.kind, EventKind::Access(_) | EventKind::Remove(_))
+        && event.paths.iter().any(|p| {
+            p.extension().is_some_and(|e| e == "md")
+                && p.parent()
+                    .is_some_and(|d| d.file_name().is_some_and(|n| n == "archive"))
+        })
+}
+
 /// Folds a debounce batch of watcher events into `(touched_today, touched_saved)`. Every queued
 /// event counts, so a `saved.md` edit that lands right behind a `today.md` event is never drained
 /// away unseen.

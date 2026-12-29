@@ -14,7 +14,7 @@ Hacker News as a local, bilingual (Chinese and English) Markdown briefing: open 
    ```
 
    It writes `~/Briefings/today.md`, then keeps it fresh and responds to ticked boxes. Ctrl-C stops it.
-3. **Tick**: open `today.md` in any editor, change `- [ ] 展开社区高赞长评` to `[x]` **and save**.
+3. **Tick**: open `today.md` in any editor, change `- [ ] 展开社区高赞长评` to `[x]` **and save**. The link at the top opens yesterday's edition, where boxes work too.
 
 Unticking in `today.md` only folds the comments; unticking in `saved.md` removes the bookmark. Both files are regenerated, so keep your own notes in another file.
 
@@ -22,7 +22,7 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 
 1. **Saved?** Only the file on disk counts. If the editor does not reload changed files, reopen it to see the result.
 2. **Is pressrun running?** See `pressrun status`. If not, run `pressrun`; it picks up boxes you already saved.
-3. **Right file?** Only `today.md` and `saved.md` are watched. For an archive file, run `pressrun reconcile --file <path>`.
+3. **Right file?** Boxes count in `today.md`, `saved.md` and `archive/`, not in copies elsewhere.
 4. **Comments ready?** The expanded block says whether the story page or its comments are still missing upstream. Later syncs retry while the box stays ticked, and the comments then appear in `saved.md`.
 
 ## Installation
@@ -32,7 +32,7 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v1.0.0
+VERSION=v1.1.0
 TARGET=aarch64-apple-darwin   # pick your platform
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -44,7 +44,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.0.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.1.0
 ```
 
 ## Keep it running
@@ -94,7 +94,7 @@ Start from [`config.example.toml`](config.example.toml). A leading `~/` is expan
 briefings_dir = "~/Obsidian/MyVault/Briefings"
 ```
 
-Check boxes in `today.md` or `saved.md` as usual. The `--watch` daemon picks up each save within a second. Files in `archive/` are copies: they are not watched, and a later sync may rewrite them.
+Check boxes in `today.md`, `saved.md` or an earlier edition in `archive/` as usual; pressrun picks up each save within a second.
 
 <details>
 <summary>All settings and their defaults</summary>
@@ -112,7 +112,7 @@ base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true            # Let `audit` search HN comments through Algolia
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.0.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.1.0 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36

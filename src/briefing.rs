@@ -108,10 +108,10 @@ pub fn parse_briefing_header_date(md: &str) -> Option<String> {
 const EXPAND_LABEL: &str = "展开社区高赞长评";
 const SAVED_LABEL: &str = "已收藏";
 
-/// Header line of `today.md`; [`render_archive_markdown`] swaps it for [`ARCHIVE_NOTE`].
-const TODAY_NOTE: &str =
-    "> 本文件会自动重写：只识别 `today.md` 里的勾选，保存后才生效；批注请写到其他笔记。";
-const ARCHIVE_NOTE: &str = "> 归档副本：守护进程不监听本文件。要在这里勾选，请保存后运行 `pressrun reconcile --file <本文件路径>`；批注请写到其他笔记。";
+const BRIEFING_NOTE: &str = "> 本文件会自动重写：只识别勾选，保存后才生效；批注请写到其他笔记。";
+
+/// Opens the block pressrun writes under a ticked box, and nowhere else.
+const EXPANDED_OPEN: &str = "<details open>";
 
 /// Upstream text rendered outside a blockquote must not look like one of our checkbox lines.
 /// The escape is invisible in rendered Markdown.
@@ -119,45 +119,52 @@ fn defuse_checkbox_markers(text: &str) -> String {
     text.replace("#hn-", "\\#hn-")
 }
 
-/// Collects `(checked, unchecked)` story ids from pressrun's own checkbox lines
-/// (`- [x] 展开社区高赞长评 #hn-1`, `- [x] 已收藏 #hn-1`). Task lists inside upstream text or user
+/// Parses one of pressrun's own checkbox lines (`- [x] 展开社区高赞长评 #hn-1`,
+/// `- [x] 已收藏 #hn-1`) into the story id and its state. Task lists inside upstream text or user
 /// notes are ignored.
+fn parse_checkbox_line(line: &str) -> Option<(i64, bool)> {
+    let trimmed = line.trim_start();
+    let state = match trimmed.get(..6)? {
+        "- [x] " | "- [X] " | "* [x] " | "* [X] " => true,
+        "- [ ] " | "* [ ] " => false,
+        _ => return None,
+    };
+    let label_and_id = trimmed[6..].trim_start();
+    let after = [EXPAND_LABEL, SAVED_LABEL]
+        .iter()
+        .find_map(|label| label_and_id.strip_prefix(label)?.strip_prefix(" #hn-"))?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((digits.parse().ok()?, state))
+}
+
+/// Collects the `(checked, unchecked)` story ids of a file.
 pub fn parse_checkbox_states(md: &str) -> (HashSet<i64>, HashSet<i64>) {
+    let (checked, unchecked): (Vec<_>, Vec<_>) = md
+        .lines()
+        .filter_map(parse_checkbox_line)
+        .partition(|(_, state)| *state);
+    let ids = |v: Vec<(i64, bool)>| v.into_iter().map(|(id, _)| id).collect();
+    (ids(checked), ids(unchecked))
+}
+
+/// Collects the `(newly checked, newly unchecked)` story ids of a briefing: a tick without the
+/// expanded block pressrun writes under it, or that block under an empty box. The same story can be
+/// in `today.md` and in `archive/`; a copy that merely lags behind the other holds no edits.
+pub fn parse_checkbox_edits(md: &str) -> (HashSet<i64>, HashSet<i64>) {
     let mut checked = HashSet::new();
     let mut unchecked = HashSet::new();
-
-    for line in md.lines() {
-        let trimmed = line.trim_start();
-        let is_checked = if trimmed.starts_with("- [x] ")
-            || trimmed.starts_with("- [X] ")
-            || trimmed.starts_with("* [x] ")
-            || trimmed.starts_with("* [X] ")
-        {
-            Some(true)
-        } else if trimmed.starts_with("- [ ] ") || trimmed.starts_with("* [ ] ") {
-            Some(false)
-        } else {
-            None
+    let mut lines = md.lines().filter(|l| !l.trim().is_empty()).peekable();
+    while let Some(line) = lines.next() {
+        let Some((id, state)) = parse_checkbox_line(line) else {
+            continue;
         };
-
-        if let Some(state) = is_checked {
-            let label_and_id = trimmed[6..].trim_start();
-            if let Some(after) = [EXPAND_LABEL, SAVED_LABEL]
-                .iter()
-                .find_map(|label| label_and_id.strip_prefix(label)?.strip_prefix(" #hn-"))
-            {
-                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(id) = digits.parse::<i64>() {
-                    if state {
-                        checked.insert(id);
-                    } else {
-                        unchecked.insert(id);
-                    }
-                }
-            }
-        }
+        let expanded = lines.peek().is_some_and(|l| l.trim() == EXPANDED_OPEN);
+        match (state, expanded) {
+            (true, false) => checked.insert(id),
+            (false, true) => unchecked.insert(id),
+            _ => false,
+        };
     }
-
     (checked, unchecked)
 }
 
@@ -242,7 +249,7 @@ fn apply_checkbox_text_to_store(
     existing_md: &str,
 ) -> Result<usize> {
     let mut hydrated_count = 0usize;
-    let (checked, unchecked) = parse_checkbox_states(existing_md);
+    let (checked, unchecked) = parse_checkbox_edits(existing_md);
     for id in unchecked {
         store.set_user_checked(id, false)?;
     }
@@ -431,36 +438,10 @@ pub fn reconcile_briefing_file(
         == Some("archive");
 
     let stories = ensure_buckets_pinned(store, &effective_date, &cfg.triage)?;
-    if is_archive_file {
-        let md = render_archive_markdown(&effective_date, &stories, &cfg.triage, &cfg.base_url);
-        atomic_write_if_changed(md_path, &md, guard)?;
-        return Ok(hydrated_count);
-    }
-    let carryover = load_morning_carryover(store, cfg, &effective_date, &stories)?;
-    let papers = if cfg.include_papers_in_briefing {
-        store.list_papers_for_date(&effective_date, 8)?
+    let rendered = if is_archive_file {
+        render_briefing_markdown(&effective_date, &stories, &cfg.triage, &cfg.base_url)
     } else {
-        Vec::new()
-    };
-    let rendered = match carryover {
-        Some((ref prev_d, ref prev_list)) => render_briefing_full(
-            &effective_date,
-            &stories,
-            Some(prev_d.as_str()),
-            prev_list,
-            &papers,
-            &cfg.triage,
-            &cfg.base_url,
-        ),
-        None => render_briefing_full(
-            &effective_date,
-            &stories,
-            None,
-            &[],
-            &papers,
-            &cfg.triage,
-            &cfg.base_url,
-        ),
+        render_today(store, cfg, &effective_date, &stories)?
     };
     atomic_write_if_changed(md_path, &rendered, guard)?;
     Ok(hydrated_count)
@@ -531,14 +512,80 @@ pub fn render_briefing_markdown(
     render_briefing_full(date, stories, None, &[], &[], triage, base_url)
 }
 
-/// Same edition as [`render_briefing_markdown`] for `archive/YYYY-MM-DD.md`, which is not watched.
-pub fn render_archive_markdown(
+/// Renders `today.md`: the edition of `date`, the morning carryover, papers when enabled, and a link
+/// to the previous edition in `archive/`.
+pub fn render_today(
+    store: &Store,
+    cfg: &AppConfig,
     date: &str,
     stories: &[StoryRecord],
-    triage: &TriageRules,
-    base_url: &str,
-) -> String {
-    render_briefing_markdown(date, stories, triage, base_url).replacen(TODAY_NOTE, ARCHIVE_NOTE, 1)
+) -> Result<String> {
+    let carryover = load_morning_carryover(store, cfg, date, stories)?;
+    let papers = if cfg.include_papers_in_briefing {
+        store.list_papers_for_date(date, 8)?
+    } else {
+        Vec::new()
+    };
+    let (prev_date, prev_stories) = match &carryover {
+        Some((d, list)) => (Some(d.as_str()), list.as_slice()),
+        None => (None, &[][..]),
+    };
+    let md = render_briefing_full(
+        date,
+        stories,
+        prev_date,
+        prev_stories,
+        &papers,
+        &cfg.triage,
+        &cfg.base_url,
+    );
+    Ok(
+        match previous_date_str(date).filter(|d| cfg.archive_md_path(d).exists()) {
+            Some(d) => md.replacen(
+                BRIEFING_NOTE,
+                &format!("> 上一期: [{d}](archive/{d}.md)，在那里也可以勾选\n{BRIEFING_NOTE}"),
+                1,
+            ),
+            None => md,
+        },
+    )
+}
+
+/// Applies the boxes ticked or unticked in `archive/YYYY-MM-DD.md` and redraws those files. Returns
+/// the number of files that held edits.
+pub fn reconcile_archive_edits(
+    store: &Store,
+    client: Option<&ZeliClient>,
+    cfg: &AppConfig,
+    guard: &mut SelfWriteGuard,
+) -> Result<usize> {
+    let entries = match fs::read_dir(cfg.briefings_dir.join("archive")) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut edited = 0usize;
+    for entry in entries {
+        let path = entry?.path();
+        let Some(date) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".md"))
+            .filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+        else {
+            continue;
+        };
+        let Ok(md) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (checked, unchecked) = parse_checkbox_edits(&md);
+        if checked.is_empty() && unchecked.is_empty() {
+            continue;
+        }
+        reconcile_briefing_file(store, client, cfg, date, &path, guard)?;
+        edited += 1;
+    }
+    Ok(edited)
 }
 
 pub fn render_briefing_with_carryover(
@@ -609,7 +656,7 @@ pub fn render_briefing_full(
     }
     out.push('\n');
     out.push_str(&format!(
-        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n{TODAY_NOTE}\n\n"
+        "> 归档页面: {base}/zh/digest/{date} · 数据与摘要译文 via Zeli ({base})\n{BRIEFING_NOTE}\n\n"
     ));
 
     if !focus.is_empty() {
@@ -817,7 +864,9 @@ fn render_story_block(
     out.push_str(&format!("- [{check_mark}] {EXPAND_LABEL} #hn-{}\n\n", s.id));
 
     if s.user_checked {
-        out.push_str("<details open>\n<summary>精选金句与社区高赞长评（via Zeli）</summary>\n\n");
+        out.push_str(&format!(
+            "{EXPANDED_OPEN}\n<summary>精选金句与社区高赞长评（via Zeli）</summary>\n\n"
+        ));
         if let Some(ref q) = s.key_quote {
             out.push_str(&format!(
                 "> **Key quote:** {}\n\n",

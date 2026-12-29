@@ -4,6 +4,27 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-29
+
+Yesterday's edition can be read and ticked like today's. No new commands, settings or dependencies.
+
+### Added
+
+- Boxes in `archive/` work: a saved tick expands the comments and bookmarks the story, also when it
+  was made while pressrun was not running. They used to be ignored, then erased when the file was
+  rewritten.
+- `today.md` links to the previous edition at the top.
+
+### Changed
+
+- An empty box folds a story only when its expanded block is still below it. The same story can be in
+  `today.md` and in the archive, and an older copy can no longer undo a tick.
+
+### Fixed
+
+- A first run without a network connection no longer asks to tick a box in a file that does not exist.
+- Unknown settings in the config file, usually typos, are reported instead of silently ignored.
+
 ## [1.0.0] - 2026-12-25
 
 Easier to start, with less to learn. Briefings, bookmarks, the MCP tools and the database are
