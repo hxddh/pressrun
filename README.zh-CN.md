@@ -23,7 +23,7 @@
 1. **保存了吗？** 只以磁盘上的文件为准。编辑器如果不会自动重新加载，请重新打开文件查看结果。
 2. **pressrun 在运行吗？** 用 `pressrun status` 查看。没有运行就执行 `pressrun`，它会补上已保存的勾选。
 3. **文件对吗？** `today.md`、`saved.md` 和 `archive/` 里的勾选有效，复制到别处的文件不算。
-4. **评论就绪了吗？** 展开块会说明是详情页还没取到，还是暂无评论译文。保持勾选，后续同步会重试，补到的评论会出现在 `saved.md`。
+4. **评论就绪了吗？** 译文常常要等一两天。在那之前，展开块会先显示几条 HN 原文评论；保持勾选，译文就绪后会自动替换。
 
 ## 安装
 
@@ -32,7 +32,7 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-VERSION=v1.1.0
+VERSION=v1.2.0
 TARGET=aarch64-apple-darwin   # 按你的平台选择
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -44,7 +44,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.1.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.0
 ```
 
 ## 后台常驻
@@ -110,9 +110,9 @@ briefings_dir = "~/Briefings"
 
 base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
-algolia_fallback = true            # Let `audit` search HN comments through Algolia
+algolia_fallback = true            # Read HN comments through Algolia: `audit`, and ticked stories without a translation
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.1.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.2.0 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36
@@ -142,7 +142,7 @@ controversy_min_comments = 30
 
 | 命令 | 用途 | 主要参数 |
 |---|---|---|
-| `sync` | 同步双语日报，写入 `today.md` 与 `archive/` | `--date`、`--backfill-days N`、`--with-radar`、`--force`、`--watch`、`--interval-secs`（≥ 900） |
+| `sync` | 同步双语日报，写入 `today.md` 与 `archive/`；`--date` 指定往日时只写归档 | `--date`、`--backfill-days N`、`--with-radar`、`--force`、`--watch`、`--interval-secs`（≥ 900） |
 | `reconcile` | 应用一次复选框修改（默认 `today.md`；对 `saved.md` 只同步收藏） | `--file`、`--date` |
 | `audit <subject>` | 引用点名某个库、服务、域名、仓库 slug、URL 或 CVE 的 HN 评论 | `--days`（180）、`--offline` |
 | `radar` | 近期 Show HN、高争议讨论与每日论文 | `--topic`、`--kind all\|show\|papers\|ratioed`、`--days`（14）、`--offline` |

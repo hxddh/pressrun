@@ -288,7 +288,7 @@ fn local_quotes(target: &Subject, s: &StoryRecord) -> Vec<Quote> {
             let (author, url) = extract_markdown_links(&header).into_iter().next()?;
             let text = body
                 .lines()
-                .map(|l| l.trim_start_matches('>').trim())
+                .map(|l| l.strip_prefix('>').unwrap_or(l).trim())
                 .collect::<Vec<_>>()
                 .join("\n");
             let hit = CommentHit {
@@ -319,7 +319,7 @@ fn algolia_quotes(
     }
     let now_ts = Utc::now().timestamp();
     let query = target.algolia_query();
-    let key = format!("quotes-v1::{query}::{}::{days}", target.hints.join(" "));
+    let key = format!("quotes-v2::{query}::{}::{days}", target.hints.join(" "));
     // An unreadable cache row is simply a miss.
     let cached = store.load_algolia_cache::<Vec<Quote>>(&key).ok().flatten();
     if let Some((quotes, ts)) = cached
@@ -369,12 +369,11 @@ fn quote_from_comment(
     thread_haystack: &str,
     min_chars: usize,
 ) -> Option<Quote> {
-    if hit.text.chars().count() < min_chars
-        || JOB_THREADS.iter().any(|t| thread_haystack.contains(t))
-    {
+    let text = drop_quoted_lines(&hit.text);
+    if text.chars().count() < min_chars || JOB_THREADS.iter().any(|t| thread_haystack.contains(t)) {
         return None;
     }
-    let lower = hit.text.to_lowercase();
+    let lower = text.to_lowercase();
     let appears = |w: &String| {
         contains_token_bounded(&lower, w) || contains_token_bounded(thread_haystack, w)
     };
@@ -382,7 +381,7 @@ fn quote_from_comment(
         return None;
     }
 
-    let sentences = split_sentences(&hit.text);
+    let sentences = split_sentences(&text);
     let mentions: Vec<usize> = (0..sentences.len())
         .filter(|&i| target.is_named_in(&sentences[i].to_lowercase()))
         .collect();
@@ -418,6 +417,20 @@ fn quote_from_comment(
         excerpt,
         score,
     })
+}
+
+/// Drops lines a commenter quotes from someone else (`> …`): they are not that commenter's words.
+/// `>90% of …` is a figure, not a quote.
+fn drop_quoted_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            !l.strip_prefix("\\>")
+                .or_else(|| l.strip_prefix('>'))
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn count_cues(lower: &str) -> u32 {

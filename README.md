@@ -23,7 +23,7 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 1. **Saved?** Only the file on disk counts. If the editor does not reload changed files, reopen it to see the result.
 2. **Is pressrun running?** See `pressrun status`. If not, run `pressrun`; it picks up boxes you already saved.
 3. **Right file?** Boxes count in `today.md`, `saved.md` and `archive/`, not in copies elsewhere.
-4. **Comments ready?** The expanded block says whether the story page or its comments are still missing upstream. Later syncs retry while the box stays ticked, and the comments then appear in `saved.md`.
+4. **Comments ready?** Translations often take a day or two. Until then the expanded block shows a few original HN comments; keep the box ticked and later syncs replace them with the translation.
 
 ## Installation
 
@@ -32,7 +32,7 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v1.1.0
+VERSION=v1.2.0
 TARGET=aarch64-apple-darwin   # pick your platform
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -44,7 +44,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.1.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.0
 ```
 
 ## Keep it running
@@ -110,9 +110,9 @@ briefings_dir = "~/Briefings"
 
 base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
-algolia_fallback = true            # Let `audit` search HN comments through Algolia
+algolia_fallback = true            # Read HN comments through Algolia: `audit`, and ticked stories without a translation
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.1.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.2.0 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36
@@ -142,7 +142,7 @@ Global flags (accepted by every subcommand): `--config`, `--data-dir`, `--briefi
 
 | Command | Purpose | Key flags |
 |---|---|---|
-| `sync` | Sync bilingual digests and write `today.md` + `archive/` | `--date`, `--backfill-days N`, `--with-radar`, `--force`, `--watch`, `--interval-secs` (≥ 900) |
+| `sync` | Sync bilingual digests and write `today.md` + `archive/`; an earlier `--date` only writes its archive file | `--date`, `--backfill-days N`, `--with-radar`, `--force`, `--watch`, `--interval-secs` (≥ 900) |
 | `reconcile` | Apply checkbox edits once (`today.md` by default; `saved.md` syncs bookmarks only) | `--file`, `--date` |
 | `audit <subject>` | Quotes from HN comments that name a library, service, domain, repo slug, URL or CVE | `--days` (180), `--offline` |
 | `radar` | Recent Show HN, ratioed threads and Daily Papers | `--topic`, `--kind all\|show\|papers\|ratioed`, `--days` (14), `--offline` |

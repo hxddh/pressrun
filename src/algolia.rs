@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 use crate::client::read_bounded_utf8_body;
 use crate::error::{PressrunError, Result};
+use crate::mcp::truncate_markdown_safe;
 
 const MAX_ALGOLIA_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// Comments requested per search. Algolia orders them by its own ranking, so the pool is much wider
@@ -127,6 +128,74 @@ pub fn search_comments(
             })
         })
         .collect())
+}
+
+/// A comment (or the story itself) in the tree Algolia returns for one HN item.
+#[derive(Debug, Deserialize)]
+struct ItemRaw {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    children: Vec<ItemRaw>,
+}
+
+impl ItemRaw {
+    fn replies(&self) -> usize {
+        self.children.iter().map(|c| 1 + c.replies()).sum()
+    }
+}
+
+/// Untranslated comments shown while a story has no Zeli translation yet.
+const THREAD_COMMENTS: usize = 5;
+const THREAD_COMMENT_CHARS: usize = 1_000;
+const MIN_THREAD_COMMENT_CHARS: usize = 80;
+
+/// The top-level comments of an HN thread that drew the most replies (Algolia has no comment scores),
+/// in the same `**[author](url)**` + blockquote form as Zeli's. Empty when nobody said much yet.
+pub fn fetch_thread_comments(
+    agent: &ureq::Agent,
+    algolia_base_url: &str,
+    user_agent: &str,
+    story_id: i64,
+) -> Result<String> {
+    let url = format!(
+        "{}/api/v1/items/{story_id}",
+        algolia_base_url.trim_end_matches('/')
+    );
+    let story: ItemRaw = fetch_algolia_json(agent, &url, user_agent)?;
+    let mut comments: Vec<(usize, &str, i64, String)> = story
+        .children
+        .iter()
+        .filter_map(|c| {
+            let text = strip_hn_html(c.text.as_deref()?);
+            (text.chars().count() >= MIN_THREAD_COMMENT_CHARS).then(|| {
+                (
+                    c.replies(),
+                    c.author.as_deref().unwrap_or("hn_user"),
+                    c.id,
+                    text,
+                )
+            })
+        })
+        .collect();
+    comments.sort_by_key(|(replies, ..)| std::cmp::Reverse(*replies));
+    Ok(comments
+        .iter()
+        .take(THREAD_COMMENTS)
+        .map(|(_, author, id, text)| {
+            let body = truncate_markdown_safe(text, THREAD_COMMENT_CHARS)
+                .lines()
+                .map(|l| format!("> {l}").trim_end().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("**[{author}](https://news.ycombinator.com/item?id={id})**\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n"))
 }
 
 fn fetch_algolia_json<T: for<'de> Deserialize<'de>>(

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 
+use crate::algolia::fetch_thread_comments;
 use crate::config::{AppConfig, APP_NAME};
 use crate::daemon::is_shutdown_requested;
 use crate::db::{HydrationState, Store};
@@ -86,6 +87,16 @@ impl ZeliClient {
 
     pub fn fast_agent(&self) -> &ureq::Agent {
         &self.fast_agent
+    }
+
+    /// The most-discussed untranslated comments of a thread, via Algolia.
+    pub fn fetch_original_comments(&self, cfg: &AppConfig, story_id: i64) -> Result<String> {
+        fetch_thread_comments(
+            &self.sync_agent,
+            &cfg.algolia_base_url,
+            &self.user_agent,
+            story_id,
+        )
     }
 
     fn agent_for_timeout(&self, timeout_ms: u64) -> &ureq::Agent {
