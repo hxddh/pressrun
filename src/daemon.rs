@@ -60,14 +60,15 @@ pub struct DaemonLock {
 impl DaemonLock {
     pub fn acquire(lock_path: &Path) -> Result<Self> {
         if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(PressrunError::at(parent))?;
         }
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(lock_path)?;
+            .open(lock_path)
+            .map_err(PressrunError::at(lock_path))?;
 
         #[cfg(unix)]
         {

@@ -4,6 +4,31 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - Unreleased
+
+A ticked story almost always has something to read. No new commands, settings or dependencies.
+
+### Added
+
+- When Zeli has not translated a ticked story's comments yet, which is usual on the first day, up to
+  five original HN comments are shown instead: the top-level ones with the most replies, via HN
+  Algolia. The translation replaces them once it exists. `algolia_fallback = false` turns this off.
+
+### Changed
+
+- `status` starts with what matters: whether pressrun is running, when it last synced and how many
+  ticked stories wait for a translation. `--json` keeps its fields and gains `waiting_stories`.
+- `radar` with a topic lists stories whose title names it before those that only mention it.
+
+### Fixed
+
+- Translations that arrive late also reach the story's file in `archive/`, not only `saved.md`.
+- An HTML tag in a title, summary or comment, such as `<textarea>`, can no longer hide the rest of the
+  page.
+- `audit` no longer attributes text that a commenter quotes (`> …`) to that commenter.
+- `sync --date` with an earlier date writes that day's archive file and leaves `today.md` alone.
+- File errors name the path, and config errors name the config file.
+
 ## [1.1.0] - 2026-12-29
 
 Yesterday's edition can be read and ticked like today's. No new commands, settings or dependencies.

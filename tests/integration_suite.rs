@@ -49,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/1.1.0 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/1.2.0 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -1427,7 +1427,7 @@ fn r3_pending_checked_young_story_auto_hydrates_on_subsequent_refresh_despite_se
     // Scheduled background refresh runs WITHOUT user touching `today.md` again:
     let newly_ready =
         pressrun::briefing::hydrate_pending_checked_stories(&store, &client, &cfg).unwrap();
-    assert_eq!(newly_ready, 1);
+    assert_eq!(newly_ready, [date]);
 
     let refreshed_stories = ensure_buckets_pinned(&store, date, &cfg.triage).unwrap();
     let final_md = render_briefing_markdown(date, &refreshed_stories, &cfg.triage, &cfg.base_url);
@@ -2847,7 +2847,7 @@ fn v042_shutdown_stops_serial_request_loops_on_this_thread() {
         .is_err());
     assert_eq!(
         pressrun::briefing::hydrate_pending_checked_stories(&store, &client, &cfg).unwrap(),
-        0
+        Vec::<String>::new()
     );
     pressrun::daemon::clear_shutdown_for_test();
 
@@ -3210,7 +3210,7 @@ fn v050_audit_failed_search_is_never_reported_as_plain_zero_match() {
     let quote = json!([{"comment_id": 7, "story_id": 8, "story_title": "Old", "author": "cached_user",
         "date": "2026-11-01", "excerpt": "Kafka broke in production.", "score": 9}]);
     store
-        .save_algolia_cache("quotes-v1::\"kafka\"::::30", &quote, 1_000_000)
+        .save_algolia_cache("quotes-v2::\"kafka\"::::30", &quote, 1_000_000)
         .unwrap();
     let stale = build_skeptic_audit_report(&store, Some(&client), &cfg, "kafka", 30).unwrap();
     assert!(
@@ -3547,7 +3547,7 @@ fn v051_placeholder_tells_missing_pages_from_missing_comments() {
         "{silent}"
     );
     for md in [missing, silent] {
-        assert!(md.contains("有了译文会写入 `saved.md`"), "{md}");
+        assert!(md.contains("有了译文会写到这里和 `saved.md`"), "{md}");
     }
     handle.join().unwrap();
 }
@@ -4005,4 +4005,273 @@ fn v110_first_run_offline_and_misspelt_settings_are_reported_plainly() {
     for key in ["`breifings_dir`", "`triage.focus_keyword`"] {
         assert!(log.contains(&format!("unknown setting {key}")), "{log}");
     }
+}
+
+fn thread_json() -> String {
+    let long = |s: &str| format!("<p>{s} {}", "and here is why it matters. ".repeat(4));
+    let reply = json!({ "id": 9, "author": "r", "text": "reply", "children": [] });
+    json!({
+        "id": 71, "author": "op", "text": null, "children": [
+            { "id": 1, "author": "quiet", "text": long("Nobody answered this"), "children": [] },
+            { "id": 2, "author": "busy", "text": long("Use a &lt;textarea&gt; here"), "children": [reply, reply] },
+            { "id": 3, "author": "short", "text": "+1", "children": [reply, reply, reply] },
+            { "id": 4, "author": null, "text": null, "children": [] },
+        ]
+    })
+    .to_string()
+}
+
+fn story_page(id: i64, comment: &str) -> String {
+    format!(
+        "# 标题\n\n> Hacker News story {id} · language: zh · submitted {}\n\n▲ 10 · by x · 💬 5\n\n## Summary\n\n摘要\n\n\
+         ## HN discussion (1 comments)\n\n### [bob](<https://news.ycombinator.com/item?id=9>)\n\n> {comment}\n",
+        days_ago(1)
+    )
+}
+
+#[test]
+fn v120_original_comments_fill_in_until_the_translation_arrives() {
+    let tmp = TempDir::new().unwrap();
+    let digest = (
+        "/digest/latest.md".to_string(),
+        digest_md(&days_ago(0), &[81]),
+    );
+    let (addr, handle) = spawn_route_server(vec![
+        digest.clone(),
+        ("/api/v1/items/71".into(), thread_json()),
+    ]);
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let toml = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        toml.replace("algolia_fallback = false", "algolia_fallback = true"),
+    )
+    .unwrap();
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    // An edition old enough that no sync rewrites it by itself.
+    let (_, archive) = seed_edition(&cfg, &Store::open(&cfg.db_path()).unwrap(), 10, [71, 72]);
+    toggle(&archive, 71, " ", "x");
+    assert!(run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+    handle.join().unwrap();
+
+    let saved = fs::read_to_string(cfg.saved_md_path()).unwrap();
+    let md = fs::read_to_string(&archive).unwrap();
+    for text in [&saved, &md] {
+        assert!(text.contains("HN 原文评论"), "{text}");
+        let busy = text.find("**[busy](https://news.ycombinator.com/item?id=2)**");
+        assert!(busy.unwrap() < text.find("**[quiet]").unwrap(), "{text}");
+        assert!(!text.contains("[short]") && !text.contains("暂无评论译文"));
+        assert!(text.contains("Use a \\<textarea>"), "{text}");
+    }
+    // Algolia text never enters `stories`, and pruning keeps what a saved story has to show.
+    let mut store = Store::open(&cfg.db_path()).unwrap();
+    assert!(store.get_story(71).unwrap().unwrap().comments_md.is_none());
+    store.save_original_comments(72, "unsaved", 0).unwrap();
+    let (kept, _) = store.original_comments(71).unwrap();
+    store.save_original_comments(71, &kept, 0).unwrap();
+    store.prune_old_records(90, Utc::now().timestamp()).unwrap();
+    assert!(store.original_comments(71).is_some() && store.original_comments(72).is_none());
+
+    // The translation arrives: it replaces the originals, in the archive as well.
+    rusqlite::Connection::open(cfg.db_path())
+        .unwrap()
+        .execute("UPDATE stories SET next_retry_at = 0", [])
+        .unwrap();
+    let (addr, handle) = spawn_route_server(vec![
+        digest,
+        ("/zh/story/71.md".into(), story_page(71, "译文来了")),
+    ]);
+    let toml = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, toml.replace(&cfg.base_url, &addr)).unwrap();
+    assert!(run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+    for path in [&archive, &cfg.saved_md_path()] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("> 译文来了"), "{text}");
+        assert!(!text.contains("HN 原文评论"), "{text}");
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn v120_disabled_or_unreachable_algolia_leaves_the_plain_placeholder() {
+    for enabled in [false, true] {
+        let (addr, handle) = spawn_route_server(vec![]);
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = test_config(&tmp, &addr);
+        cfg.algolia_fallback = enabled;
+        let store = Store::open(&cfg.db_path()).unwrap();
+        let (day, archive) = seed_edition(&cfg, &store, 1, [71, 72]);
+        toggle(&archive, 71, " ", "x");
+        toggle(&archive, 72, " ", "x");
+        let client = ZeliClient::new(&cfg).unwrap();
+        let mut guard = SelfWriteGuard::new();
+        reconcile_briefing_file(&store, Some(&client), &cfg, &day, &archive, &mut guard).unwrap();
+        let md = fs::read_to_string(&archive).unwrap();
+        assert_eq!(md.matches("尚未取到该帖的 Zeli 详情页").count(), 2, "{md}");
+        drop(client);
+        // One failure is enough to stop asking for the rest of the batch.
+        let asked = handle.join().unwrap();
+        let algolia = asked.iter().filter(|u| u.contains("/items/")).count();
+        assert_eq!(algolia, usize::from(enabled), "{asked:?}");
+    }
+}
+
+#[test]
+fn v120_upstream_tags_cannot_swallow_the_page() {
+    use pressrun::briefing::escape_html_tags;
+    for (raw, escaped) in [
+        ("在 <pre> 和 </b> 中", "在 \\<pre> 和 \\</b> 中"),
+        ("a < b, 1<2, `<pre>` ok", "a < b, 1<2, `<pre>` ok"),
+        ("[x](<https://e.com>) \\<i>", "[x](<https://e.com>) \\<i>"),
+        ("```\n<div>\n``` <div>", "```\n<div>\n``` \\<div>"),
+        ("lone ` then <b>", "lone ` then \\<b>"),
+        ("末尾\\", "末尾\\"),
+    ] {
+        assert_eq!(escape_html_tags(raw), escaped);
+    }
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let day = days_ago(0);
+    let tagged = entry(1, 1, "用 <select> 标签", "甚至 <textarea> 中");
+    store
+        .ingest_digest_entries(&day, "zh", &[tagged], 1, 1)
+        .unwrap();
+    store.set_user_checked(1, true).unwrap();
+    let stories = ensure_buckets_pinned(&store, &day, &cfg.triage).unwrap();
+    reconcile_saved_bookmarks_file(&store, &cfg, &mut SelfWriteGuard::new()).unwrap();
+    for md in [
+        render_briefing_markdown(&day, &stories, &cfg.triage, &cfg.base_url),
+        fs::read_to_string(cfg.saved_md_path()).unwrap(),
+    ] {
+        assert!(
+            md.contains("\\<select>") && md.contains("\\<textarea>"),
+            "{md}"
+        );
+    }
+}
+
+#[test]
+fn v120_audit_never_attributes_quoted_text_to_the_commenter() {
+    let filler = "I would rather keep what we have because it has worked for many years.";
+    let hits = vec![
+        algolia_comment(
+            1,
+            10,
+            "Tools",
+            &format!("&gt; Kafka crashed in production and we migrated.<p>{filler}"),
+        ),
+        algolia_comment(
+            2,
+            11,
+            "Brokers",
+            &format!(
+                "&gt; Is it any good?<p>Kafka crashed in production and we migrated. {filler}"
+            ),
+        ),
+        algolia_comment(
+            3,
+            12,
+            "Usage",
+            &format!("&gt;90% of our Kafka cost was storage in production. {filler}"),
+        ),
+    ];
+    let (addr, handle) = spawn_route_server(vec![(
+        "/api/v1/search".into(),
+        json!({ "hits": hits }).to_string(),
+    )]);
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp, &addr);
+    cfg.algolia_fallback = true;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let report = build_skeptic_audit_report(&store, Some(&client), &cfg, "kafka", 180).unwrap();
+    assert!(!report.contains("item?id=1)"), "{report}");
+    assert!(
+        report.contains("item?id=2)") && report.contains(">90% of our Kafka"),
+        "{report}"
+    );
+    assert!(!report.contains("Is it any good"), "{report}");
+    drop(client);
+    handle.join().unwrap();
+}
+
+#[test]
+fn v120_radar_lists_stories_about_the_topic_first() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    for (age, e) in [
+        (0, entry(1, 1, "黏土动画", "agent 也能调用")),
+        (3, entry(2, 1, "测试你的 Agent", "红队引擎")),
+    ] {
+        store
+            .ingest_digest_entries(&days_ago(age), "zh", &[e], 1, 1)
+            .unwrap();
+    }
+    let ids = |topic| -> Vec<i64> {
+        let found = store.search_radar_stories(topic, false, false, 14, 5);
+        found.unwrap().iter().map(|s| s.id).collect()
+    };
+    assert_eq!(ids(Some("agent")), [2, 1]);
+    assert_eq!(ids(None), [1, 2]);
+}
+
+#[test]
+fn v120_dated_sync_leaves_today_alone_and_errors_name_the_path() {
+    let tmp = TempDir::new().unwrap();
+    let day = days_ago(3);
+    let (addr, handle) = spawn_route_server(vec![
+        (format!("/digest/{day}.md"), digest_md(&day, &[31])),
+        ("/digest/latest.md".into(), digest_md(&days_ago(0), &[81])),
+    ]);
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    assert!(run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+    let today_md = fs::read_to_string(cfg.today_md_path()).unwrap();
+    let out = run_cli(&tmp, &cfg_path, &["sync", "--date", &day]);
+    let log = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        out.status.success() && log.contains(&format!("archive/{day}.md")),
+        "{log}"
+    );
+    assert!(cfg.archive_md_path(&day).exists());
+    assert_eq!(fs::read_to_string(cfg.today_md_path()).unwrap(), today_md);
+
+    let store = Store::open(&cfg.db_path()).unwrap();
+    store.set_user_checked(81, true).unwrap();
+    let out = run_cli(&tmp, &cfg_path, &["status"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    for line in [
+        "Running:    no; run `pressrun`",
+        &format!("Last sync:  just now (edition {})", days_ago(0)),
+        "Waiting:    1 ticked",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+
+    let missing = tmp.path().join("nope.toml");
+    let bad = tmp.path().join("bad.toml");
+    fs::write(&bad, "briefings_dir = 3\n").unwrap();
+    for path in [&missing, &bad] {
+        let out = run_cli(&tmp, path, &["status"]);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            !out.status.success() && err.contains(path.to_str().unwrap()),
+            "{err}"
+        );
+    }
+    // A file where the briefings folder should be.
+    let blocked = tmp.path().join("bad.toml/briefings");
+    let out = run_cli(
+        &tmp,
+        &cfg_path,
+        &["--briefings-dir", blocked.to_str().unwrap(), "sync"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        !out.status.success() && err.contains("bad.toml/briefings"),
+        "{err}"
+    );
+    handle.join().unwrap();
 }

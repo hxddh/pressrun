@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::algolia::splice_rebuttal_line_under_first_comment;
 use crate::client::ZeliClient;
-use crate::config::{AppConfig, TriageRules};
+use crate::config::{AppConfig, TriageRules, APP_NAME};
 use crate::daemon::is_shutdown_requested;
 use crate::db::{HydrationState, PaperRecord, Store, StoryRecord, MAX_LOOKBACK_DAYS};
-use crate::error::Result;
+use crate::error::{PressrunError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
@@ -110,13 +110,59 @@ const SAVED_LABEL: &str = "已收藏";
 
 const BRIEFING_NOTE: &str = "> 本文件会自动重写：只识别勾选，保存后才生效；批注请写到其他笔记。";
 
+const ORIGINALS_TTL_SECS: i64 = 6 * 3_600;
+
 /// Opens the block pressrun writes under a ticked box, and nowhere else.
 const EXPANDED_OPEN: &str = "<details open>";
 
-/// Upstream text rendered outside a blockquote must not look like one of our checkbox lines.
-/// The escape is invisible in rendered Markdown.
-fn defuse_checkbox_markers(text: &str) -> String {
-    text.replace("#hn-", "\\#hn-")
+/// Upstream text rendered outside a blockquote must not look like one of our checkbox lines, and a
+/// stray tag must not swallow the rest of the page. The escapes are invisible in rendered Markdown.
+fn defuse_upstream(text: &str) -> String {
+    escape_html_tags(&text.replace("#hn-", "\\#hn-"))
+}
+
+/// Escapes the `<` of anything that would be read as an HTML tag (`<textarea>`), except inside code
+/// and in `<https://…>` links.
+pub fn escape_html_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut rest = text;
+    while let Some(pos) = rest.find(['<', '`', '\\']) {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let len = match tail.as_bytes()[0] {
+            b'`' => {
+                let run = tail.len() - tail.trim_start_matches('`').len();
+                code_span_len(tail, run).unwrap_or(run)
+            }
+            b'\\' => 1 + tail[1..].chars().next().map_or(0, char::len_utf8),
+            _ => {
+                let next = tail[1..].chars().next();
+                let is_tag = next.is_some_and(|c| c.is_ascii_alphabetic() || "/!?".contains(c));
+                let is_link = tail.starts_with("<http://") || tail.starts_with("<https://");
+                if is_tag && !is_link {
+                    out.push('\\');
+                }
+                1
+            }
+        };
+        out.push_str(&tail[..len]);
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Length of the code span or fence that `s` opens with a run of `run` backticks, if it is closed.
+fn code_span_len(s: &str, run: usize) -> Option<usize> {
+    let mut at = run;
+    loop {
+        at += s[at..].find('`')?;
+        let closing = s[at..].len() - s[at..].trim_start_matches('`').len();
+        at += closing;
+        if closing == run {
+            return Some(at);
+        }
+    }
 }
 
 /// Parses one of pressrun's own checkbox lines (`- [x] 展开社区高赞长评 #hn-1`,
@@ -250,6 +296,7 @@ fn apply_checkbox_text_to_store(
 ) -> Result<usize> {
     let mut hydrated_count = 0usize;
     let (checked, unchecked) = parse_checkbox_edits(existing_md);
+    let mut algolia_up = true;
     for id in unchecked {
         store.set_user_checked(id, false)?;
     }
@@ -267,10 +314,44 @@ fn apply_checkbox_text_to_store(
                 {
                     hydrated_count += 1;
                 }
+                if algolia_up {
+                    if let Err(e) = refresh_original_comments(store, cli, cfg, id) {
+                        eprintln!("[{APP_NAME}] HN comments warning: {e}");
+                        algolia_up = false;
+                    }
+                }
             }
         }
     }
     Ok(hydrated_count)
+}
+
+/// Fetches untranslated comments for a story Zeli has not translated yet, and again every few hours
+/// while the thread is young. Returns whether there is something new to show.
+fn refresh_original_comments(
+    store: &Store,
+    client: &ZeliClient,
+    cfg: &AppConfig,
+    id: i64,
+) -> Result<bool> {
+    let Some(story) = store.get_story(id)?.filter(|s| s.comments_md.is_none()) else {
+        return Ok(false);
+    };
+    let now_ts = Utc::now().timestamp();
+    let cached = store.original_comments(id);
+    let two_days_ago = (Utc::now().date_naive() - chrono::Duration::days(2)).to_string();
+    let is_current = cached.as_ref().is_some_and(|(_, fetched_at)| {
+        now_ts - fetched_at < ORIGINALS_TTL_SECS || story.first_seen_date < two_days_ago
+    });
+    if !cfg.algolia_fallback || is_current || is_shutdown_requested() {
+        return Ok(false);
+    }
+    let md = client.fetch_original_comments(cfg, id)?;
+    // A thread does not lose its comments: keep what is there if a later answer comes back empty.
+    let old = cached.map(|(md, _)| md).unwrap_or_default();
+    let md = if md.is_empty() { old.clone() } else { md };
+    store.save_original_comments(id, &md, now_ts)?;
+    Ok(md != old)
 }
 
 /// Applies `existing_md`, then re-reads the file: hydrating a story can take seconds, and boxes the
@@ -307,7 +388,7 @@ pub fn ingest_briefing_checkboxes_only(
     let existing = match fs::read_to_string(md_path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(PressrunError::at(md_path)(e)),
     };
     if guard.is_self_write(md_path, &existing) {
         return Ok(0);
@@ -318,14 +399,16 @@ pub fn ingest_briefing_checkboxes_only(
 /// Automatically retries comment hydration on previously checked (`user_checked = 1`) stories whose
 /// Zeli comments were still generating (`comments_md IS NULL`) when the user first checked them,
 /// fulfilling the inline placeholder promise even when `today.md` has not been edited again.
+/// Returns the edition date of every story that has something new to show.
 pub fn hydrate_pending_checked_stories(
     store: &Store,
     client: &ZeliClient,
     cfg: &AppConfig,
-) -> Result<usize> {
+) -> Result<Vec<String>> {
     let now_ts = Utc::now().timestamp();
     let pending_ids = store.list_pending_checked_story_ids(now_ts, 10)?;
-    let mut newly_ready = 0usize;
+    let mut changed = Vec::new();
+    let mut algolia_up = true;
     for id in pending_ids {
         if is_shutdown_requested() {
             break;
@@ -335,11 +418,23 @@ pub fn hydrate_pending_checked_stories(
             // Due again at once, but behind the stories that have waited longer.
             store.record_story_404_backoff(id, 0, Utc::now().timestamp())?;
         }
-        if fetched.is_ok() && store.get_story(id)?.and_then(|s| s.comments_md).is_some() {
-            newly_ready += 1;
+        let mut has_news = false;
+        if algolia_up {
+            match refresh_original_comments(store, client, cfg, id) {
+                Ok(new) => has_news = new,
+                Err(e) => {
+                    eprintln!("[{APP_NAME}] HN comments warning: {e}");
+                    algolia_up = false;
+                }
+            }
+        }
+        if let Some(story) = store.get_story(id)? {
+            if has_news || story.comments_md.is_some() {
+                changed.push(story.first_seen_date);
+            }
         }
     }
-    Ok(newly_ready)
+    Ok(changed)
 }
 
 /// Syncs `[x]` / `[ ]` edits from the configured `saved.md` into `bookmarked` and re-renders the ledger.
@@ -375,7 +470,7 @@ pub fn reconcile_saved_bookmarks_at(
             true
         }
         Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(PressrunError::at(saved_path)(e)),
     };
 
     let bookmarked = store.list_bookmarked_stories()?;
@@ -418,7 +513,7 @@ pub fn reconcile_briefing_file(
     let existing = match fs::read_to_string(md_path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(PressrunError::at(md_path)(e)),
     };
 
     if guard.is_self_write(md_path, &existing) {
@@ -459,7 +554,7 @@ pub fn prune_archive_files(
     let entries = match fs::read_dir(archive_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(PressrunError::at(archive_dir)(e)),
     };
     let cutoff = today - chrono::Duration::days(i64::from(keep_days.clamp(7, MAX_LOOKBACK_DAYS)));
     let bookmarked = store.bookmarked_story_ids()?;
@@ -562,7 +657,7 @@ pub fn reconcile_archive_edits(
     let entries = match fs::read_dir(cfg.briefings_dir.join("archive")) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(PressrunError::at(&cfg.briefings_dir.join("archive"))(e)),
     };
     let mut edited = 0usize;
     for entry in entries {
@@ -686,7 +781,7 @@ pub fn render_briefing_full(
             papers.len()
         ));
         for p in papers {
-            let title = p.title_zh.as_deref().unwrap_or(&p.title_en);
+            let title = escape_html_tags(p.title_zh.as_deref().unwrap_or(&p.title_en));
             let author_tag = if p.author_participating {
                 " · `作者参与答疑`"
             } else {
@@ -714,7 +809,7 @@ pub fn render_briefing_full(
             {
                 let flat = sum.replace('\n', " ");
                 let mut iter = flat.trim().chars();
-                let snippet: String = iter.by_ref().take(180).collect();
+                let snippet = escape_html_tags(&iter.by_ref().take(180).collect::<String>());
                 let ellipsis = if iter.next().is_some() { "…" } else { "" };
                 out.push_str(&format!("  > {snippet}{ellipsis}\n"));
             }
@@ -761,7 +856,7 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
         let zeli_url = format!("{base}/zh/story/{}", s.id);
         out.push_str(&format!(
             "## {} (`{}`)\n\n",
-            s.display_title_zh(),
+            escape_html_tags(s.display_title_zh()),
             s.first_seen_date
         ));
         out.push_str(&format!(
@@ -777,14 +872,11 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
         ));
         let summary = s.display_summary();
         if !summary.is_empty() {
-            out.push_str(&defuse_checkbox_markers(summary));
+            out.push_str(&defuse_upstream(summary));
             out.push_str("\n\n");
         }
         if let Some(ref q) = s.key_quote {
-            out.push_str(&format!(
-                "> **Key quote:** {}\n\n",
-                defuse_checkbox_markers(q)
-            ));
+            out.push_str(&format!("> **Key quote:** {}\n\n", defuse_upstream(q)));
         }
         // Keep hydrated community comments (plus any cached 2nd-level rebuttal) with the bookmark so the
         // ledger stays fully readable offline; collapsed by default to keep the ledger scannable.
@@ -794,8 +886,13 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
             out.push_str(
                 "<details>\n<summary>精选社区高赞长评（离线存档 · via Zeli）</summary>\n\n",
             );
-            out.push_str(enriched.trim_end());
+            out.push_str(escape_html_tags(&enriched).trim_end());
             out.push_str("\n\n</details>\n\n");
+        } else if let Some(ref originals) = s.original_comments_md {
+            out.push_str(&format!(
+                "<details>\n<summary>HN 原文评论（译文就绪后自动替换 · via HN Algolia）</summary>\n\n{}\n\n</details>\n\n",
+                escape_html_tags(originals)
+            ));
         }
     }
     out
@@ -822,11 +919,16 @@ fn render_story_block(
         ""
     };
 
-    out.push_str(&format!("### {}{}\n\n", s.display_title_zh(), slot_badge));
+    out.push_str(&format!(
+        "### {}{}\n\n",
+        escape_html_tags(s.display_title_zh()),
+        slot_badge
+    ));
 
     if let (Some(en), Some(zh)) = (&s.title_en, &s.title_zh) {
         if en != zh {
-            out.push_str(&format!("*Original: {}*\n\n", escape_markdown_emphasis(en)));
+            let en = escape_markdown_emphasis(en).replace('<', "\\<");
+            out.push_str(&format!("*Original: {en}*\n\n"));
         }
     }
 
@@ -856,7 +958,7 @@ fn render_story_block(
 
     let summary = s.display_summary();
     if !summary.is_empty() {
-        out.push_str(&defuse_checkbox_markers(summary));
+        out.push_str(&defuse_upstream(summary));
         out.push_str("\n\n");
     }
 
@@ -864,18 +966,25 @@ fn render_story_block(
     out.push_str(&format!("- [{check_mark}] {EXPAND_LABEL} #hn-{}\n\n", s.id));
 
     if s.user_checked {
+        let originals = s.original_comments_md.as_deref();
+        let heading = match originals.filter(|_| s.comments_md.is_none()) {
+            Some(_) => "HN 原文评论（via HN Algolia）",
+            None => "精选金句与社区高赞长评（via Zeli）",
+        };
         out.push_str(&format!(
-            "{EXPANDED_OPEN}\n<summary>精选金句与社区高赞长评（via Zeli）</summary>\n\n"
+            "{EXPANDED_OPEN}\n<summary>{heading}</summary>\n\n"
         ));
         if let Some(ref q) = s.key_quote {
-            out.push_str(&format!(
-                "> **Key quote:** {}\n\n",
-                defuse_checkbox_markers(q)
-            ));
+            out.push_str(&format!("> **Key quote:** {}\n\n", defuse_upstream(q)));
         }
         if let Some(ref c_md) = s.comments_md {
-            out.push_str(c_md);
+            out.push_str(&escape_html_tags(c_md));
             out.push('\n');
+        } else if let Some(originals) = originals {
+            out.push_str(&format!(
+                "*（译文还没就绪，先看回复最多的几条原文。保持勾选，译文就绪后自动替换。）*\n\n{}\n",
+                escape_html_tags(originals)
+            ));
         } else {
             // `DigestOnly` means Zeli's story page was never received (404, or the fetch failed).
             let why = if s.hydration_state == HydrationState::DigestOnly {
@@ -884,7 +993,7 @@ fn render_story_block(
                 "Zeli 已收录该帖，但暂无评论译文"
             };
             out.push_str(&format!(
-                "*（{why}。保持勾选，后续同步会重试；有了译文会写入 `saved.md`。可先点击上方 HN 讨论查看原帖。）*\n"
+                "*（{why}。保持勾选，后续同步会重试；有了译文会写到这里和 `saved.md`。可先点击上方 HN 讨论查看原帖。）*\n"
             ));
         }
         out.push_str("\n</details>\n\n");
@@ -982,7 +1091,7 @@ pub fn atomic_write_if_changed(
     }
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent).map_err(PressrunError::at(parent))?;
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -990,11 +1099,11 @@ pub fn atomic_write_if_changed(
     let tmp_path = parent.join(format!(".{fname}.pressrun.tmp"));
 
     {
-        let mut f = File::create(&tmp_path)?;
+        let mut f = File::create(&tmp_path).map_err(PressrunError::at(&tmp_path))?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp_path, path)?;
+    fs::rename(&tmp_path, path).map_err(PressrunError::at(path))?;
     guard.record_write(path, content);
     Ok(WriteOutcome::Written)
 }

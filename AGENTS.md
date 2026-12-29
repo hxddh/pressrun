@@ -27,7 +27,8 @@ closed port `127.0.0.1:9`. CLI behaviour is tested by spawning `env!("CARGO_BIN_
   A bare `pressrun` is the everyday command (`sync --watch`). `--help` lists only `audit`, `status`,
   `mcp` and `service`, and `config.example.toml` only two keys; the rest is in the README reference.
 - **Two-table isolation.** `stories` (and its FTS5 index) holds only Zeli data. Algolia results
-  live only in `algolia_cache` as JSON bundles. Never write placeholder Algolia rows into `stories`.
+  live only in `algolia_cache` as JSON bundles, including the original comments shown while a
+  translation is missing (`StoryRecord::original_comments_md` is filled from there on read). Never write placeholder Algolia rows into `stories`.
 - **Slots are pinned.** `first_seen_date`, `edition_slot` and `pinned_bucket` are set once. Slot `0`
   is Show HN radar and slot `99` is ad-hoc hydration; neither should inflate the `[印次 #N]` count.
 - **Quotes name the subject.** `audit` never prints an excerpt that does not contain the subject's

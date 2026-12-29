@@ -339,10 +339,12 @@ fn run() -> Result<()> {
                     force,
                     &mut guard,
                 )?;
-                eprintln!(
-                    "[{APP_NAME}] synced {active_date} -> {}",
-                    cfg.today_md_path().display()
-                );
+                let written = if is_earlier_edition(date.as_deref()) {
+                    cfg.archive_md_path(&active_date)
+                } else {
+                    cfg.today_md_path()
+                };
+                eprintln!("[{APP_NAME}] synced {active_date} -> {}", written.display());
             }
         }
         Commands::Reconcile { file, date } => {
@@ -484,6 +486,7 @@ fn print_status_report(store: &Store, cfg: &AppConfig, as_json: bool) -> Result<
     let log_dir = cfg.default_log_dir();
     let log_bytes = dir_total_bytes(&log_dir);
     let now_ts = Utc::now().timestamp();
+    let waiting = store.count_waiting_stories()?;
 
     if as_json {
         let payload = json!({
@@ -500,79 +503,68 @@ fn print_status_report(store: &Store, cfg: &AppConfig, as_json: bool) -> Result<
             "log_dir": log_dir,
             "log_bytes": log_bytes,
             "max_log_bytes": cfg.max_log_bytes,
+            "waiting_stories": waiting,
             "store": diag,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
-    let daemon_str = match daemon_state {
-        Some(Some(pid)) => format!("running (PID {pid})"),
-        Some(None) => "running (lock held)".to_string(),
-        None => "stopped".to_string(),
+    let running = match daemon_state {
+        Some(Some(pid)) => format!("yes (PID {pid})"),
+        Some(None) => "yes".to_string(),
+        None => "no; run `pressrun` to start it".to_string(),
     };
+    let last_sync = diag
+        .endpoints
+        .iter()
+        .filter(|ep| ep.last_digest_date.is_some())
+        .max_by_key(|ep| ep.last_fetched_at)
+        .map_or("never".to_string(), |ep| {
+            format!(
+                "{} (edition {})",
+                format_age(now_ts - ep.last_fetched_at),
+                ep.last_digest_date.as_deref().unwrap_or_default()
+            )
+        });
+    let file = |path: PathBuf, exists: bool| {
+        let note = if exists { "" } else { " (not written yet)" };
+        format!("{}{note}", path.display())
+    };
+    let size = |bytes: u64| format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
 
+    println!("pressrun v{}\n", env!("CARGO_PKG_VERSION"));
+    println!("Running:    {running}");
+    println!("Last sync:  {last_sync}");
+    println!("Today:      {}", file(cfg.today_md_path(), today_exists));
     println!(
-        "# pressrun v{} Status & Diagnostics\n",
-        env!("CARGO_PKG_VERSION")
+        "Saved:      {}, {} stories",
+        file(cfg.saved_md_path(), saved_exists),
+        diag.bookmarked_stories
     );
-    println!("- Daemon (`--watch`):  {daemon_str}");
+    println!("Waiting:    {waiting} ticked stories without a translation yet");
     println!(
-        "- SQLite WAL Store:    {} ({:.1} KiB)",
-        cfg.db_path().display(),
-        (db_bytes as f64) / 1024.0
-    );
-    println!(
-        "- Archive Coverage:    {} stories ({} bilingual) · range: {} .. {}",
+        "Archive:    {archive_count} files, {} stories, {} .. {}",
         diag.total_stories,
-        diag.bilingual_stories,
         diag.oldest_story_date.as_deref().unwrap_or("none"),
         diag.latest_story_date.as_deref().unwrap_or("none")
     );
     println!(
-        "- Hydration Breakdown: DigestOnly={} · SummaryReady={} · Sealed={}",
-        diag.digest_only_stories, diag.summary_ready_stories, diag.sealed_stories
+        "Database:   {} ({})",
+        cfg.db_path().display(),
+        size(db_bytes)
     );
-    println!(
-        "- Saved & Radar:       Bookmarked={} · DailyPapers={} · AlgoliaCache={}",
-        diag.bookmarked_stories, diag.total_papers, diag.algolia_cache_entries
-    );
-    println!(
-        "- Briefings Workspace: today.md={} · saved.md={} · archive/*.md={}",
-        if today_exists { "present" } else { "missing" },
-        if saved_exists { "present" } else { "none" },
-        archive_count
-    );
-    println!(
-        "- Daemon Logs:         {} ({:.1} KiB / cap {:.1} KiB)",
-        log_dir.display(),
-        (log_bytes as f64) / 1024.0,
-        (cfg.max_log_bytes as f64) / 1024.0
-    );
-
-    if !diag.endpoints.is_empty() {
-        println!("\n## Upstream Poll State");
-        for ep in &diag.endpoints {
-            let age_mins = ((now_ts - ep.last_fetched_at).max(0)) / 60;
-            let date_note = ep
-                .last_digest_date
-                .as_deref()
-                .map(|d| format!(" · edition={d}"))
-                .unwrap_or_default();
-            println!(
-                "- `{}`: {}m ago{}{}",
-                ep.endpoint,
-                age_mins,
-                date_note,
-                ep.etag
-                    .as_deref()
-                    .map(|e| format!(" · etag={e}"))
-                    .unwrap_or_default()
-            );
-        }
-    }
-
+    println!("Logs:       {} ({})", log_dir.display(), size(log_bytes));
     Ok(())
+}
+
+fn format_age(secs: i64) -> String {
+    match secs.max(0) / 60 {
+        0 => "just now".to_string(),
+        m @ 1..=119 => format!("{m} min ago"),
+        m @ 120..=2879 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / 1440),
+    }
 }
 
 fn count_files_with_ext(dir: &Path, ext: &str) -> usize {
@@ -767,7 +759,14 @@ fn sync_and_render_once(
     }
 
     // Automatically backfill any previously checked `[x]` stories whose Zeli comments just finished generating!
-    let _ = hydrate_pending_checked_stories(store, client, cfg)?;
+    for date in hydrate_pending_checked_stories(store, client, cfg)? {
+        // Earlier editions are not redrawn below. A file the user removed stays removed.
+        if cfg.archive_md_path(&date).exists() {
+            if let Err(e) = write_archive_file(store, cfg, &date, guard) {
+                eprintln!("[{APP_NAME}] archive update warning for {date}: {e}");
+            }
+        }
+    }
 
     let stories = ensure_buckets_pinned(store, &resolved_date, &cfg.triage)?;
 
@@ -793,11 +792,18 @@ fn sync_and_render_once(
     }
     let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
     let stories = ensure_buckets_pinned(store, &resolved_date, &cfg.triage)?;
-    let today_md = render_today(store, cfg, &resolved_date, &stories)?;
-    atomic_write_if_changed(&today_path, &today_md, guard)?;
+    // `--date` fetches an earlier edition into the archive; today.md stays today's.
+    if !is_earlier_edition(target_date) {
+        let today_md = render_today(store, cfg, &resolved_date, &stories)?;
+        atomic_write_if_changed(&today_path, &today_md, guard)?;
+    }
 
     write_archive_file(store, cfg, &resolved_date, guard)?;
     Ok(resolved_date)
+}
+
+fn is_earlier_edition(target_date: Option<&str>) -> bool {
+    target_date.is_some_and(|d| d < Utc::now().format("%Y-%m-%d").to_string().as_str())
 }
 
 fn write_archive_file(
@@ -828,7 +834,7 @@ fn run_watch_loop(
     interval_secs: u64,
     guard: &mut SelfWriteGuard,
 ) -> Result<()> {
-    fs::create_dir_all(&cfg.briefings_dir)?;
+    fs::create_dir_all(&cfg.briefings_dir).map_err(PressrunError::at(&cfg.briefings_dir))?;
 
     let now_wall = Utc::now().timestamp();
     let mut scheduler = SyncScheduler::new(interval_secs, now_wall);

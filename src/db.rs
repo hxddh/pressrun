@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::error::Result;
+use crate::error::{PressrunError, Result};
 use crate::parser::{DailyPaperItem, DigestEntry, HnContentItem, ParsedStoryDetail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,8 @@ pub struct StoryRecord {
     pub bookmarked: bool,
     /// 2nd-level reply cached by pressrun < 0.5; still rendered in `saved.md`, never fetched anymore.
     pub top_rebuttal_md: Option<String>,
+    /// Untranslated comments from `algolia_cache`, for ticked or saved stories without `comments_md`.
+    pub original_comments_md: Option<String>,
 }
 
 impl StoryRecord {
@@ -144,6 +146,9 @@ const STORY_SELECT_COLS: &str =
     hydration_state, next_retry_at, user_checked, submitted_date, \
     submitted_ts, bookmarked, top_rebuttal_md";
 
+/// `algolia_cache` keys of untranslated thread comments: this prefix plus the story id.
+const THREAD_KEY: &str = "thread-v1::";
+
 pub struct Store {
     conn: Connection,
 }
@@ -151,7 +156,7 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(PressrunError::at(parent))?;
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -875,9 +880,10 @@ impl Store {
             "SELECT {STORY_SELECT_COLS} FROM stories WHERE bookmarked = 1 ORDER BY first_seen_date DESC, score DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], row_to_story)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.attach_original_comments(&mut rows);
         Ok(rows)
     }
 
@@ -897,10 +903,45 @@ impl Store {
              ORDER BY CASE WHEN edition_slot = 0 THEN 90 ELSE edition_slot END ASC, edition_rank ASC, id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![date], row_to_story)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.attach_original_comments(&mut rows);
         Ok(rows)
+    }
+
+    fn attach_original_comments(&self, stories: &mut [StoryRecord]) {
+        for s in stories {
+            if s.comments_md.is_none() && (s.user_checked || s.bookmarked) {
+                s.original_comments_md = self
+                    .original_comments(s.id)
+                    .map(|(md, _)| md)
+                    .filter(|md| !md.is_empty());
+            }
+        }
+    }
+
+    /// Untranslated comments cached for a story and when they were fetched; empty text means the
+    /// thread had none worth showing. An unreadable cache row is simply a miss.
+    pub fn original_comments(&self, id: i64) -> Option<(String, i64)> {
+        self.load_algolia_cache(&format!("{THREAD_KEY}{id}"))
+            .ok()
+            .flatten()
+    }
+
+    pub fn save_original_comments(&self, id: i64, md: &str, now_ts: i64) -> Result<()> {
+        self.save_algolia_cache(&format!("{THREAD_KEY}{id}"), &md, now_ts)
+    }
+
+    /// Ticked stories that have no translated comments yet.
+    pub fn count_waiting_stories(&self) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM stories WHERE user_checked = 1 AND comments_md IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
     }
 
     /// Oldest and newest `published_date` of the stored Daily Papers.
@@ -1117,6 +1158,8 @@ impl Store {
             .into_iter()
             .filter(|s| matches_all_tokens(s, &tokens))
             .collect();
+        // Stories about the topic come before those that only mention it; newest first within each.
+        filtered.sort_by_key(|s| !title_matches_all_tokens(s, &tokens));
         filtered.truncate(limit);
         Ok(filtered)
     }
@@ -1307,8 +1350,10 @@ impl Store {
             params![cutoff_date],
         )?;
         let algolia_cache_deleted = tx.execute(
-            "DELETE FROM algolia_cache WHERE fetched_at < ?1",
-            params![cache_cutoff_ts],
+            // Saved stories keep the only comments they have.
+            "DELETE FROM algolia_cache WHERE fetched_at < ?1 AND cache_key NOT IN
+                (SELECT ?2 || id FROM stories WHERE bookmarked = 1 AND comments_md IS NULL)",
+            params![cache_cutoff_ts, THREAD_KEY],
         )?;
         tx.commit()?;
 
@@ -1379,6 +1424,7 @@ fn row_to_story(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoryRecord> {
         submitted_ts: r.get(22)?,
         bookmarked: r.get::<_, i64>(23)? != 0,
         top_rebuttal_md: r.get(24)?,
+        original_comments_md: None,
     })
 }
 
@@ -1458,6 +1504,19 @@ pub fn escape_sql_like(raw: &str) -> String {
 
 /// Candidate rows fetched from SQL before Rust-side word-boundary filtering and ranking.
 const SKEPTIC_CANDIDATE_POOL: usize = 400;
+
+fn title_matches_all_tokens(story: &StoryRecord, tokens: &[String]) -> bool {
+    let title = format!(
+        "{} {} {}",
+        story.title_en.as_deref().unwrap_or(""),
+        story.title_zh.as_deref().unwrap_or(""),
+        story.orig_domain.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    tokens
+        .iter()
+        .all(|t| contains_token_bounded(&title, &t.to_lowercase()))
+}
 
 fn matches_all_tokens(story: &StoryRecord, tokens: &[String]) -> bool {
     if tokens.is_empty() {
