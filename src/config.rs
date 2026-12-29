@@ -8,7 +8,7 @@ use crate::error::{PressrunError, Result};
 pub const APP_NAME: &str = "pressrun";
 pub const DEFAULT_BASE_URL: &str = "https://zeli.app";
 pub const DEFAULT_ALGOLIA_URL: &str = "https://hn.algolia.com";
-pub const DEFAULT_USER_AGENT: &str = "pressrun/1.0.0 (+https://zeli.app/docs)";
+pub const DEFAULT_USER_AGENT: &str = "pressrun/1.1.0 (+https://zeli.app/docs)";
 pub const DEFAULT_LAUNCHD_LABEL: &str = "local.pressrun.daemon";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +82,30 @@ pub struct AppConfig {
     pub triage: TriageRules,
 }
 
+/// Settings in a config file that pressrun does not have, usually typos.
+fn unknown_keys(raw: &str) -> Vec<String> {
+    let (Ok(given), Ok(known)) = (
+        raw.parse::<toml::Table>(),
+        toml::Table::try_from(AppConfig::default()),
+    ) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    for (key, value) in &given {
+        match (known.get(key), value) {
+            (None, _) => unknown.push(key.clone()),
+            (Some(toml::Value::Table(known)), toml::Value::Table(given)) => unknown.extend(
+                given
+                    .keys()
+                    .filter(|k| !known.contains_key(*k))
+                    .map(|k| format!("{key}.{k}")),
+            ),
+            _ => {}
+        }
+    }
+    unknown
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let base_dir = default_home_dir()
@@ -111,20 +135,26 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
-        let mut cfg = if let Some(path) = config_path {
-            let raw = fs::read_to_string(expand_tilde(path))?;
-            toml::from_str::<AppConfig>(&raw)?
-        } else {
-            let default_cfg = default_home_dir()
-                .join(".config")
-                .join(APP_NAME)
-                .join("config.toml");
-            if default_cfg.exists() {
-                let raw = fs::read_to_string(default_cfg)?;
+        let default_path = default_home_dir()
+            .join(".config")
+            .join(APP_NAME)
+            .join("config.toml");
+        let path = match config_path {
+            Some(path) => Some(expand_tilde(path)),
+            None => Some(default_path).filter(|p| p.exists()),
+        };
+        let mut cfg = match path {
+            Some(path) => {
+                let raw = fs::read_to_string(&path)?;
+                for key in unknown_keys(&raw) {
+                    eprintln!(
+                        "[{APP_NAME}] ignoring unknown setting `{key}` in {}",
+                        path.display()
+                    );
+                }
                 toml::from_str::<AppConfig>(&raw)?
-            } else {
-                AppConfig::default()
             }
+            None => AppConfig::default(),
         };
 
         if let Ok(env_ua) = std::env::var("PRESSRUN_USER_AGENT") {
@@ -193,7 +223,7 @@ impl AppConfig {
             && (ua.contains("Chrome/") || ua.contains("Firefox/") || ua.contains("Safari/"));
         if looks_like_spoofed_browser {
             return Err(PressrunError::Config(
-                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/1.0.0'".into(),
+                "Refusing spoofed browser User-Agent; specify an honest tool identifier such as 'pressrun/1.1.0'".into(),
             ));
         }
         Ok(())

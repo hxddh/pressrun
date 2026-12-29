@@ -14,7 +14,7 @@
    ```
 
    它会写好 `~/Briefings/today.md`，并持续更新、响应勾选。按 Ctrl-C 停止。
-3. **勾选**：用任意编辑器打开 `today.md`，把 `- [ ] 展开社区高赞长评` 改成 `[x]` **并保存**。
+3. **勾选**：用任意编辑器打开 `today.md`，把 `- [ ] 展开社区高赞长评` 改成 `[x]` **并保存**。开头的“上一期”链接可以打开昨天那期，那里也能勾选。
 
 在 `today.md` 取消勾选只是收起评论，在 `saved.md` 取消勾选才会移出收藏。这两个文件会自动重写，自己的批注请写在别的文件里。
 
@@ -22,7 +22,7 @@
 
 1. **保存了吗？** 只以磁盘上的文件为准。编辑器如果不会自动重新加载，请重新打开文件查看结果。
 2. **pressrun 在运行吗？** 用 `pressrun status` 查看。没有运行就执行 `pressrun`，它会补上已保存的勾选。
-3. **文件对吗？** 只监听 `today.md` 和 `saved.md`。归档文件请执行 `pressrun reconcile --file <路径>`。
+3. **文件对吗？** `today.md`、`saved.md` 和 `archive/` 里的勾选有效，复制到别处的文件不算。
 4. **评论就绪了吗？** 展开块会说明是详情页还没取到，还是暂无评论译文。保持勾选，后续同步会重试，补到的评论会出现在 `saved.md`。
 
 ## 安装
@@ -32,7 +32,7 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-VERSION=v1.0.0
+VERSION=v1.1.0
 TARGET=aarch64-apple-darwin   # 按你的平台选择
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -44,7 +44,7 @@ install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.0.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.1.0
 ```
 
 ## 后台常驻
@@ -94,7 +94,7 @@ pressrun service install-launchd
 briefings_dir = "~/Obsidian/MyVault/Briefings"
 ```
 
-照常在 `today.md` 或 `saved.md` 里勾选复选框即可，`--watch` 守护进程会在一秒内响应每次保存。`archive/` 里的文件是副本：不会被监听，之后的同步也可能重写它们。
+在 `today.md`、`saved.md` 或 `archive/` 里的往期照常勾选即可，保存后一秒内就会响应。
 
 <details>
 <summary>全部配置项与默认值</summary>
@@ -112,7 +112,7 @@ base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true            # Let `audit` search HN comments through Algolia
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.0.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.1.0 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36
