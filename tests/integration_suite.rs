@@ -4505,3 +4505,34 @@ fn v121_stray_backticks_do_not_hide_a_tag() {
         assert_eq!(escape_html_tags(raw), escaped);
     }
 }
+
+#[test]
+fn v121_a_tick_made_while_pressrun_starts_is_not_missed() {
+    let tmp = TempDir::new().unwrap();
+    let (addr, handle) = spawn_route_server(vec![(
+        "/digest/latest.md".into(),
+        digest_md(&days_ago(0), &[41]),
+    )]);
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    let today = cfg.today_md_path();
+    // Ticks once, the moment today.md appears, while pressrun is still finishing its first sync.
+    let ticker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if today.exists() {
+                toggle(&today, 41, " ", "x");
+                return;
+            }
+            thread::yield_now();
+        }
+    });
+    let started = Instant::now();
+    let saved = || fs::read_to_string(cfg.saved_md_path()).is_ok_and(|s| s.contains("#hn-41"));
+    let log = run_bare_until(&tmp, &cfg_path, || {
+        saved() || started.elapsed() > Duration::from_secs(8)
+    });
+    ticker.join().unwrap();
+    assert!(saved(), "{log}");
+    handle.join().unwrap();
+}

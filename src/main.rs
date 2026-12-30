@@ -836,6 +836,21 @@ fn run_watch_loop(
 ) -> Result<()> {
     fs::create_dir_all(&cfg.briefings_dir).map_err(PressrunError::at(&cfg.briefings_dir))?;
 
+    // Watch before the first sync: today.md can be ticked as soon as that sync has written it.
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })
+    .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
+
+    let archive_dir = cfg.briefings_dir.join("archive");
+    fs::create_dir_all(&archive_dir)?;
+    for dir in [&cfg.briefings_dir, &archive_dir] {
+        watcher
+            .watch(dir, RecursiveMode::NonRecursive)
+            .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
+    }
+
     let now_wall = Utc::now().timestamp();
     let mut scheduler = SyncScheduler::new(interval_secs, now_wall);
     let mut active_date = store
@@ -868,20 +883,6 @@ fn run_watch_loop(
                 );
             }
         }
-    }
-
-    let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
-    })
-    .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
-
-    let archive_dir = cfg.briefings_dir.join("archive");
-    fs::create_dir_all(&archive_dir)?;
-    for dir in [&cfg.briefings_dir, &archive_dir] {
-        watcher
-            .watch(dir, RecursiveMode::NonRecursive)
-            .map_err(|e| PressrunError::Io(io::Error::other(e.to_string())))?;
     }
 
     let today_path = cfg.today_md_path();
