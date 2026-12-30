@@ -4,7 +4,16 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.2.2] - 2026-12-30
+
+Ticking several stories in a row no longer looks stuck. No new commands, settings or dependencies.
+
+### Changed
+
+- A ticked story is written to `saved.md` at once, before its comments are downloaded.
+- Comments of several ticked stories are fetched together, up to four at a time, instead of one by one.
+- When HN Algolia is slow, a tick waits five seconds at most for the original comments. A later sync
+  adds them.
 
 ### Removed
 

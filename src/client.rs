@@ -6,7 +6,7 @@ use chrono::Utc;
 use crate::algolia::fetch_thread_comments;
 use crate::config::{AppConfig, APP_NAME};
 use crate::daemon::is_shutdown_requested;
-use crate::db::{HydrationState, Store};
+use crate::db::{HydrationState, Store, StoryRecord};
 use crate::error::{PressrunError, Result};
 use crate::parser::{
     parse_daily_papers_json, parse_digest_md, parse_hn_content_json, parse_story_md,
@@ -94,12 +94,18 @@ impl ZeliClient {
     }
 
     /// The most-discussed untranslated comments of a thread, via Algolia.
-    pub fn fetch_original_comments(&self, cfg: &AppConfig, story_id: i64) -> Result<String> {
+    pub fn fetch_original_comments(
+        &self,
+        cfg: &AppConfig,
+        story_id: i64,
+        timeout_ms: u64,
+    ) -> Result<String> {
         fetch_thread_comments(
             &self.sync_agent,
             &cfg.algolia_base_url,
             &self.user_agent,
             story_id,
+            Duration::from_millis(timeout_ms),
         )
     }
 
@@ -405,47 +411,50 @@ impl ZeliClient {
         mature_hours: i64,
         force: bool,
     ) -> Result<HydrationState> {
-        let now_ts = Utc::now().timestamp();
         let existing = store.get_story(story_id)?;
-
-        if let Some(ref rec) = existing {
-            if !force {
-                if rec.hydration_state == HydrationState::Sealed {
-                    return Ok(HydrationState::Sealed);
-                }
-                if now_ts < rec.next_retry_at {
-                    return Ok(rec.hydration_state);
-                }
-            }
+        if let Some(rec) = existing.as_ref().filter(|r| !force && !is_story_due(r)) {
+            return Ok(rec.hydration_state);
         }
-
-        let prev_etag = if force {
-            None
-        } else {
-            existing.as_ref().and_then(|r| r.etag.as_deref())
-        };
-        let path = format!("/zh/story/{story_id}.md");
-
-        match self.fetch_path(&path, prev_etag, timeout_ms)? {
-            FetchOutcome::Ok { body, etag } => {
-                let parsed = parse_story_md(&body)?;
-                store.apply_story_detail(&parsed, etag.as_deref(), mature_hours, now_ts)
-            }
-            FetchOutcome::NotModified => {
-                store.record_story_not_modified(story_id, mature_hours, now_ts)?;
-                Ok(store
-                    .get_story(story_id)?
-                    .map(|s| s.hydration_state)
-                    .unwrap_or(HydrationState::DigestOnly))
-            }
-            FetchOutcome::NotFound => {
-                store.record_story_not_found(story_id, now_ts)?;
-                Ok(existing
-                    .map(|s| s.hydration_state)
-                    .unwrap_or(HydrationState::DigestOnly))
-            }
-        }
+        let etag = existing.and_then(|r| r.etag).filter(|_| !force);
+        let outcome = self.fetch_story(story_id, etag.as_deref(), timeout_ms)?;
+        apply_story_outcome(store, story_id, outcome, mature_hours)
     }
+
+    pub(crate) fn fetch_story(
+        &self,
+        story_id: i64,
+        etag: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<FetchOutcome> {
+        self.fetch_path(&format!("/zh/story/{story_id}.md"), etag, timeout_ms)
+    }
+}
+
+/// Whether Zeli should be asked for this story now.
+pub(crate) fn is_story_due(rec: &StoryRecord) -> bool {
+    rec.hydration_state != HydrationState::Sealed && Utc::now().timestamp() >= rec.next_retry_at
+}
+
+pub(crate) fn apply_story_outcome(
+    store: &Store,
+    story_id: i64,
+    outcome: FetchOutcome,
+    mature_hours: i64,
+) -> Result<HydrationState> {
+    let now_ts = Utc::now().timestamp();
+    match outcome {
+        FetchOutcome::Ok { body, etag } => {
+            let parsed = parse_story_md(&body)?;
+            return store.apply_story_detail(&parsed, etag.as_deref(), mature_hours, now_ts);
+        }
+        FetchOutcome::NotModified => {
+            store.record_story_not_modified(story_id, mature_hours, now_ts)?;
+        }
+        FetchOutcome::NotFound => store.record_story_not_found(story_id, now_ts)?,
+    }
+    Ok(store
+        .get_story(story_id)?
+        .map_or(HydrationState::DigestOnly, |s| s.hydration_state))
 }
 
 /// Which radar feeds [`ZeliClient::sync_radar_feeds_with`] should refresh.
@@ -503,6 +512,9 @@ struct ShutdownAwareReader<R> {
 
 impl<R: Read> Read for ShutdownAwareReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if is_shutdown_requested() {
+            return Err(std::io::Error::other("shutdown requested"));
+        }
         match self.inner.read(buf) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown_requested() => {
                 Err(std::io::Error::other("shutdown requested"))
