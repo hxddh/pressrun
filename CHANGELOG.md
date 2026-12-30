@@ -20,6 +20,8 @@ Existing features keep their promises. No new commands, settings or dependencies
 
 - Removing a story in `saved.md` right after ticking another one is no longer lost when the ledger is
   long.
+- A box ticked in the moment between the first write of `today.md` and the end of start-up is no
+  longer missed until the next sync.
 - A tag such as `<textarea>` between two stray backticks in different paragraphs is escaped too.
 - The README's install steps create `~/.local/bin` and explain how to add it to the PATH.
 
