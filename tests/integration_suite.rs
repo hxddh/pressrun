@@ -49,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/1.2.0 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/1.2.1 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -400,6 +400,11 @@ fn handles_404_backoff_etag_304_and_spoofed_ua_rejection() {
         .unwrap();
     assert_eq!(hits_404.load(Ordering::SeqCst), 1);
 
+    // In a fresh edition, so that it is still worth asking again.
+    let young = entry(50661646, 1, "Young", "Pending");
+    store
+        .ingest_digest_entries(&days_ago(0), "zh", &[young], 1, now_ts)
+        .unwrap();
     let st1 = client
         .hydrate_story(&store, 50661646, 2000, 36, false)
         .unwrap();
@@ -1383,7 +1388,7 @@ fn r3_pending_checked_young_story_auto_hydrates_on_subsequent_refresh_despite_se
     let store = Store::open(&cfg.db_path()).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let mut guard = SelfWriteGuard::new();
-    let date = "2026-11-27";
+    let date = &days_ago(1);
     let now_ts = Utc::now().timestamp();
 
     store
@@ -1427,7 +1432,7 @@ fn r3_pending_checked_young_story_auto_hydrates_on_subsequent_refresh_despite_se
     // Scheduled background refresh runs WITHOUT user touching `today.md` again:
     let newly_ready =
         pressrun::briefing::hydrate_pending_checked_stories(&store, &client, &cfg).unwrap();
-    assert_eq!(newly_ready, [date]);
+    assert_eq!(newly_ready, std::slice::from_ref(date));
 
     let refreshed_stories = ensure_buckets_pinned(&store, date, &cfg.triage).unwrap();
     let final_md = render_briefing_markdown(date, &refreshed_stories, &cfg.triage, &cfg.base_url);
@@ -4274,4 +4279,220 @@ fn v120_dated_sync_leaves_today_alone_and_errors_name_the_path() {
         "{err}"
     );
     handle.join().unwrap();
+}
+
+#[test]
+fn v121_audit_prefers_the_spelling_the_user_typed() {
+    // The false friends score higher (they mention production, migration, bugs and cost).
+    let filler = "and that is how it has been for as long as I can remember.";
+    let mut hits: Vec<Value> = (1..=4)
+        .map(|i| {
+            let text =
+                format!("{i} linear algebra bugs in production cost us a slow migration, {filler}");
+            algolia_comment(i, 10 + i, "Math", &text)
+        })
+        .collect();
+    for i in 5..=7 {
+        let text = format!("{i} We moved our tickets to Linear in production last year, {filler}");
+        hits.push(algolia_comment(i, 10 + i, "Trackers", &text));
+    }
+    let run = |hits: &[Value], subject: &str| {
+        let (addr, handle) = spawn_route_server(vec![(
+            "/api/v1/search".into(),
+            json!({ "hits": hits }).to_string(),
+        )]);
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = test_config(&tmp, &addr);
+        cfg.algolia_fallback = true;
+        let store = Store::open(&cfg.db_path()).unwrap();
+        let client = ZeliClient::new(&cfg).unwrap();
+        // A lower-case search first: its cached quotes must not answer for the other spelling.
+        build_skeptic_audit_report(&store, Some(&client), &cfg, "linear", 180).unwrap();
+        let report = build_skeptic_audit_report(&store, Some(&client), &cfg, subject, 180).unwrap();
+        drop(client);
+        handle.join().unwrap();
+        report
+    };
+    let report = run(&hits, "Linear");
+    assert!(!report.contains("algebra"), "{report}");
+    assert_eq!(report.matches("moved our tickets").count(), 3, "{report}");
+    assert!(run(&hits, "linear").contains("algebra"));
+    // Too few exact ones: other spellings still fill in.
+    assert!(run(&hits[..4], "Linear").contains("algebra"));
+}
+
+#[test]
+fn v121_stories_never_translated_stop_waiting() {
+    let untranslated = |id: i64| {
+        story_page(id, "")
+            .split("## HN")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let (addr, handle) = spawn_route_server(vec![
+        ("/zh/story/21.md".into(), untranslated(21)),
+        ("/zh/story/51.md".into(), untranslated(51)),
+        ("/zh/story/71.md".into(), untranslated(71)),
+        ("/api/v1/items/".into(), thread_json()),
+        ("/digest/latest.md".into(), digest_md(&days_ago(0), &[81])),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, &addr, 0);
+    let toml = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        toml.replace("algolia_fallback = false", "algolia_fallback = true"),
+    )
+    .unwrap();
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    let store = Store::open(&cfg.db_path()).unwrap();
+    seed_edition(&cfg, &store, 1, [21, 22]);
+    seed_edition(&cfg, &store, 5, [51, 52]);
+    let (_, old) = seed_edition(&cfg, &store, 20, [71, 72]);
+    // Ticked long ago with an earlier version, so only the background check reaches them.
+    for id in [21, 51, 71] {
+        store.set_user_checked(id, true).unwrap();
+        store.set_bookmarked(id, true).unwrap();
+    }
+    assert_eq!(store.count_waiting_stories().unwrap(), 3);
+    assert!(run_cli(&tmp, &cfg_path, &["sync"]).status.success());
+
+    let wait = |id| store.get_story(id).unwrap().unwrap().next_retry_at - Utc::now().timestamp();
+    assert!(wait(21) <= 900, "a fresh story is checked at every sync");
+    assert!((86_000..=86_400).contains(&wait(51)), "{}", wait(51));
+    assert!(store.get_story(71).unwrap().unwrap().translation_given_up());
+    assert_eq!(store.count_waiting_stories().unwrap(), 2);
+    let far = Utc::now().timestamp() + 400 * 86_400;
+    let due = store.list_pending_checked_story_ids(far, 10).unwrap();
+    assert!(due.contains(&51) && !due.contains(&71), "{due:?}");
+
+    // The files say so, and keep the originals and the bookmark.
+    let md = fs::read_to_string(&old).unwrap();
+    assert!(md.contains("Zeli 没有翻译这篇的评论"), "{md}");
+    assert!(md.contains("**[busy]") && !md.contains("自动替换"), "{md}");
+    let saved = fs::read_to_string(cfg.saved_md_path()).unwrap();
+    assert!(
+        saved.contains("Zeli 没有译文") && saved.contains("#hn-71"),
+        "{saved}"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn v121_giving_up_waits_for_the_original_comments() {
+    let page = story_page(71, "")
+        .split("## HN")
+        .next()
+        .unwrap()
+        .to_string();
+    let (addr, handle) = spawn_route_server(vec![("/zh/story/71.md".into(), page)]);
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp, &addr);
+    cfg.algolia_fallback = true;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    seed_edition(&cfg, &store, 20, [71, 72]);
+    store.set_user_checked(71, true).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let changed =
+        pressrun::briefing::hydrate_pending_checked_stories(&store, &client, &cfg).unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
+    let story = store.get_story(71).unwrap().unwrap();
+    assert!(!story.translation_given_up());
+    assert!(story.next_retry_at > Utc::now().timestamp() + 80_000);
+    drop(client);
+    handle.join().unwrap();
+}
+
+#[test]
+fn v121_an_edit_made_while_the_ledger_is_drawn_is_kept() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let summary = "很长的摘要。".repeat(400);
+    let entries: Vec<_> = (1..=600)
+        .map(|id| entry(id, id as u32, "题", &summary))
+        .collect();
+    store
+        .ingest_digest_entries(&days_ago(1), "zh", &entries, 1, 1)
+        .unwrap();
+    for id in 1..=600 {
+        store.set_bookmarked(id, true).unwrap();
+    }
+    let path = cfg.saved_md_path();
+    reconcile_saved_bookmarks_file(&store, &cfg, &mut SelfWriteGuard::new()).unwrap();
+    let untick = |id: i64| {
+        let md = fs::read_to_string(&path).unwrap();
+        let line = md
+            .lines()
+            .find(|l| l.contains(&format!("#hn-{id} ")))
+            .unwrap();
+        fs::write(&path, md.replace(line, &line.replace("[x]", "[ ]"))).unwrap();
+    };
+    untick(1);
+    let watcher = Store::open(&cfg.db_path()).unwrap();
+    thread::scope(|s| {
+        let pass = s.spawn(|| {
+            let store = Store::open(&cfg.db_path()).unwrap();
+            reconcile_saved_bookmarks_file(&store, &cfg, &mut SelfWriteGuard::new()).unwrap()
+        });
+        // Story 1 is gone from the database: the file was read and the ledger is being drawn.
+        while watcher.get_story(1).unwrap().unwrap().bookmarked {
+            thread::yield_now();
+        }
+        untick(2);
+        assert!(pass.join().unwrap());
+    });
+    let md = fs::read_to_string(&path).unwrap();
+    assert!(!md.contains("#hn-1 ") && !md.contains("#hn-2 "));
+    assert!(md.contains("#hn-3 "));
+    assert!(!watcher.get_story(2).unwrap().unwrap().bookmarked);
+}
+
+#[test]
+fn v121_https_requests_use_the_http_proxy_from_the_environment() {
+    use std::io::Read;
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let (mut conn, _) = proxy.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let n = conn.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = write_cli_config(&tmp, "https://zeli.invalid", 0);
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pressrun"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("sync")
+        .env_clear()
+        .env("HOME", tmp.path())
+        // The usual pair of settings: the SOCKS address cannot be used and must not win.
+        .env("ALL_PROXY", "socks5://127.0.0.1:9")
+        .env("HTTPS_PROXY", &url)
+        .output()
+        .unwrap();
+    // Unblocks the listener if nothing came through the proxy.
+    let _ = std::net::TcpStream::connect(&url[7..]).map(|mut c| c.write_all(b"none"));
+    assert!(handle
+        .join()
+        .unwrap()
+        .starts_with("CONNECT zeli.invalid:443"));
+}
+
+#[test]
+fn v121_stray_backticks_do_not_hide_a_tag() {
+    use pressrun::briefing::escape_html_tags;
+    for (raw, escaped) in [
+        (
+            "a ` b\n\n<textarea>\n\nc ` d",
+            "a ` b\n\n\\<textarea>\n\nc ` d",
+        ),
+        ("> a ` b\n>\n> <pre> ` d", "> a ` b\n>\n> \\<pre> ` d"),
+        ("`one\n<b>` line", "`one\n<b>` line"),
+        ("```\n<div>\n\n<p>\n```", "```\n<div>\n\n<p>\n```"),
+    ] {
+        assert_eq!(escape_html_tags(raw), escaped);
+    }
 }

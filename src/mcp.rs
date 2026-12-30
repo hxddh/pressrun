@@ -339,7 +339,7 @@ fn handle_rpc_request(
                             "properties": {
                                 "subject": {
                                     "type": "string",
-                                    "description": "Name, domain, repo slug (e.g. rust/tokio), http(s) URL or CVE. The first word is the subject; add a qualifier when the name is ambiguous: `uv python`, `neon postgres`. English names work best; Chinese searches the local archive."
+                                    "description": "Name, domain, repo slug (e.g. rust/tokio), http(s) URL or CVE. The first word is the subject; keep its capitals (`Linear`, not `linear`) and add a qualifier when the name is ambiguous: `uv python`, `neon postgres`. English names work best; Chinese searches the local archive."
                                 },
                                 "days": {
                                     "type": "integer",

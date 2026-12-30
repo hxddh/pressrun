@@ -23,7 +23,7 @@
 1. **保存了吗？** 只以磁盘上的文件为准。编辑器如果不会自动重新加载，请重新打开文件查看结果。
 2. **pressrun 在运行吗？** 用 `pressrun status` 查看。没有运行就执行 `pressrun`，它会补上已保存的勾选。
 3. **文件对吗？** `today.md`、`saved.md` 和 `archive/` 里的勾选有效，复制到别处的文件不算。
-4. **评论就绪了吗？** 译文常常要等一两天。在那之前，展开块会先显示几条 HN 原文评论；保持勾选，译文就绪后会自动替换。
+4. **评论就绪了吗？** 译文常常要等一两天。在那之前，展开块会先显示几条 HN 原文评论；保持勾选，译文就绪后会自动替换。有些帖子 Zeli 一直不翻译，两周后 pressrun 会停止查询并注明。
 
 ## 安装
 
@@ -32,19 +32,26 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。
 
 ```bash
-VERSION=v1.2.0
+VERSION=v1.2.1
 TARGET=aarch64-apple-darwin   # 按你的平台选择
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xzf "pressrun-${VERSION}-${TARGET}.tar.gz"
-install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   # 或 /usr/local/bin
+mkdir -p ~/.local/bin
+install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun
+```
+
+如果终端提示 `command not found: pressrun`，把这个目录加入 PATH，再打开一个新终端：
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # bash 用 ~/.bashrc
 ```
 
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.1
 ```
 
 ## 后台常驻
@@ -69,7 +76,7 @@ pressrun service install-launchd
 
 | 工具 | 参数 | 返回内容 |
 |---|---|---|
-| `hn_skeptic_audit` | `subject`（字符串，必填；名称、slug、`http(s)://` URL 或 CVE；名字有歧义时可追加限定词，如 `neon postgres`），`days`（整数，默认 180，范围 1–3650） | 最多 6 条点名该对象的 HN 评论引文（本地归档 + 一次 HN Algolia 评论检索，缓存 1 小时）、标题或域名点名它的归档帖子，以及关联论文；某个来源不可用时会明确说明 |
+| `hn_skeptic_audit` | `subject`（字符串，必填；名称、slug、`http(s)://` URL 或 CVE；请保留大写，写 `Linear` 而不是 `linear`；名字有歧义时可追加限定词，如 `neon postgres`），`days`（整数，默认 180，范围 1–3650） | 最多 6 条点名该对象的 HN 评论引文（本地归档 + 一次 HN Algolia 评论检索，缓存 1 小时）、标题或域名点名它的归档帖子，以及关联论文；某个来源不可用时会明确说明 |
 | `hn_recent_radar` | `topic`（字符串，可选），`kind`（`all` · `show` · `papers` · `ratioed`，默认 `all`），`days`（整数，默认 14，范围 1–365） | 近期 Show HN 新项目、高争议讨论与每日论文（优先列出开源仓库） |
 
 两个工具都返回 Markdown。除非以 `pressrun mcp --offline` 运行，缺失或过期的数据会按需从上游拉取；刷新失败时会在结果里注明。
@@ -85,7 +92,7 @@ pressrun service install-launchd
 | 配置文件（可选） | `~/.config/pressrun/config.toml` | `--config` |
 | 守护进程日志 | `~/Library/Logs/pressrun/`（macOS）· `<data_dir>/logs/`（Linux） | |
 
-可以从 [`config.example.toml`](config.example.toml) 开始配置。配置值和命令行路径参数中开头的 `~/` 会自动展开。环境变量 `PRESSRUN_BASE_URL`、`PRESSRUN_ALGOLIA_URL`、`PRESSRUN_USER_AGENT` 会覆盖对应的配置项。
+可以从 [`config.example.toml`](config.example.toml) 开始配置。配置值和命令行路径参数中开头的 `~/` 会自动展开。环境变量 `PRESSRUN_BASE_URL`、`PRESSRUN_ALGOLIA_URL`、`PRESSRUN_USER_AGENT` 会覆盖对应的配置项。在终端里运行时，会使用 `HTTPS_PROXY` 或 `ALL_PROXY` 里的 HTTP 代理；macOS 后台服务读不到终端里设置的变量。
 
 **在 Obsidian 里阅读：** 把 `briefings_dir` 指向 vault 内的一个文件夹：
 
@@ -112,7 +119,7 @@ base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true            # Read HN comments through Algolia: `audit`, and ticked stories without a translation
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.2.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.2.1 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36

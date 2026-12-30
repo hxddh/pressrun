@@ -28,6 +28,7 @@ const CACHED_QUOTES: usize = 12;
 const SOLID_SCORE: u32 = 3;
 /// Passing mentions shown when nothing solid was found.
 const MAX_WEAK_QUOTES: usize = 2;
+const MIN_EXACT_QUOTES: usize = 3;
 const EXCERPT_CHARS: usize = 420;
 const MIN_COMMENT_CHARS: usize = 80;
 const MIN_LOCAL_COMMENT_CHARS: usize = 30;
@@ -100,10 +101,17 @@ pub struct Subject {
     pub qualifiers: Vec<String>,
     /// Lower-cased slug owner / ecosystem: preferred, never required.
     pub hints: Vec<String>,
+    /// The name as typed, if it has a capital: `Linear` is a tool, `linear` is mostly just a word.
+    pub cased: Option<String>,
 }
 
 impl Subject {
     pub fn parse(normalized: &str) -> Option<Self> {
+        let cased = normalized
+            .split_whitespace()
+            .next()
+            .filter(|w| !w.contains('/') && w.chars().any(char::is_uppercase))
+            .map(|w| w.replace('"', ""));
         let lower = normalized.to_lowercase().replace('"', " ");
         let mut words = lower.split_whitespace();
         let mut segments = split_search_tokens(words.next()?);
@@ -118,11 +126,18 @@ impl Subject {
             names,
             qualifiers: words.flat_map(split_search_tokens).collect(),
             hints: segments,
+            cased,
         })
     }
 
     fn is_named_in(&self, lower: &str) -> bool {
         self.names.iter().any(|n| contains_token_bounded(lower, n))
+    }
+
+    fn is_spelled_in(&self, text: &str) -> bool {
+        self.cased
+            .as_ref()
+            .is_some_and(|c| contains_token_bounded(text, c))
     }
 
     fn algolia_query(&self) -> String {
@@ -144,6 +159,9 @@ pub struct Quote {
     pub date: String,
     pub excerpt: String,
     pub score: u32,
+    /// The excerpt spells the name with the capitals the user typed.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 /// Where the HN-wide half of the evidence came from. Always printed, so a zero match caused by a
@@ -319,7 +337,10 @@ fn algolia_quotes(
     }
     let now_ts = Utc::now().timestamp();
     let query = target.algolia_query();
-    let key = format!("quotes-v2::{query}::{}::{days}", target.hints.join(" "));
+    let mut key = format!("quotes-v2::{query}::{}::{days}", target.hints.join(" "));
+    if let Some(cased) = &target.cased {
+        key.push_str(&format!("::{cased}"));
+    }
     // An unreadable cache row is simply a miss.
     let cached = store.load_algolia_cache::<Vec<Quote>>(&key).ok().flatten();
     if let Some((quotes, ts)) = cached
@@ -385,7 +406,10 @@ fn quote_from_comment(
     let mentions: Vec<usize> = (0..sentences.len())
         .filter(|&i| target.is_named_in(&sentences[i].to_lowercase()))
         .collect();
-    let first = *mentions.first()?;
+    let first = *mentions
+        .iter()
+        .find(|&&i| target.is_spelled_in(&sentences[i]))
+        .or(mentions.first())?;
     let excerpt = excerpt_around(target, &sentences, first)?;
 
     let near: HashSet<usize> = mentions
@@ -414,6 +438,7 @@ fn quote_from_comment(
         story_title: hit.story_title.clone(),
         author: hit.author.clone(),
         date: hit.created_date.clone(),
+        exact: target.is_spelled_in(&excerpt),
         excerpt,
         score,
     })
@@ -503,7 +528,15 @@ fn excerpt_around(target: &Subject, sentences: &[String], first: usize) -> Optio
 /// Ranks quotes, drops duplicates and copy-pasted text, caps each thread, and keeps weak passing
 /// mentions only when nothing solid exists.
 fn select_quotes(mut quotes: Vec<Quote>, limit: usize) -> Vec<Quote> {
-    quotes.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.date.cmp(&a.date)));
+    // `render it` does not name Render: other spellings only fill in when the exact one is rare.
+    if quotes.iter().filter(|q| q.exact).count() >= MIN_EXACT_QUOTES {
+        quotes.retain(|q| q.exact);
+    }
+    quotes.sort_by(|a, b| {
+        (b.exact, b.score)
+            .cmp(&(a.exact, a.score))
+            .then_with(|| b.date.cmp(&a.date))
+    });
     let limit = if quotes.first().is_some_and(|q| q.score >= SOLID_SCORE) {
         quotes.retain(|q| q.score >= SOLID_SCORE);
         limit

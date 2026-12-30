@@ -4,6 +4,25 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - Unreleased
+
+Existing features keep their promises. No new commands, settings or dependencies.
+
+### Changed
+
+- `audit` prefers comments that spell the name with the capitals you typed, so `Linear` no longer
+  returns linear algebra. Names that are also common words may get fewer quotes, but better ones.
+- A ticked story that Zeli never translates is checked daily after three days and no longer after two
+  weeks. Its block then says so, and `status` stops counting it as waiting.
+- An HTTP proxy in `HTTPS_PROXY` or `ALL_PROXY` is used.
+
+### Fixed
+
+- Removing a story in `saved.md` right after ticking another one is no longer lost when the ledger is
+  long.
+- A tag such as `<textarea>` between two stray backticks in different paragraphs is escaped too.
+- The README's install steps create `~/.local/bin` and explain how to add it to the PATH.
+
 ## [1.2.0] - 2026-12-29
 
 A ticked story almost always has something to read. No new commands, settings or dependencies.
