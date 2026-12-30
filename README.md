@@ -23,7 +23,7 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 1. **Saved?** Only the file on disk counts. If the editor does not reload changed files, reopen it to see the result.
 2. **Is pressrun running?** See `pressrun status`. If not, run `pressrun`; it picks up boxes you already saved.
 3. **Right file?** Boxes count in `today.md`, `saved.md` and `archive/`, not in copies elsewhere.
-4. **Comments ready?** Translations often take a day or two. Until then the expanded block shows a few original HN comments; keep the box ticked and later syncs replace them with the translation.
+4. **Comments ready?** Translations often take a day or two. Until then the expanded block shows a few original HN comments; keep the box ticked and later syncs replace them with the translation. Zeli never translates some threads; after two weeks pressrun stops asking and says so.
 
 ## Installation
 
@@ -32,19 +32,26 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
 
 ```bash
-VERSION=v1.2.0
+VERSION=v1.2.1
 TARGET=aarch64-apple-darwin   # pick your platform
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xzf "pressrun-${VERSION}-${TARGET}.tar.gz"
-install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun   # or /usr/local/bin
+mkdir -p ~/.local/bin
+install -m 755 "pressrun-${VERSION}-${TARGET}/pressrun" ~/.local/bin/pressrun
+```
+
+If the shell then says `command not found: pressrun`, add the folder to your PATH and open a new terminal:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # bash: ~/.bashrc
 ```
 
 ### With Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.0
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.1
 ```
 
 ## Keep it running
@@ -69,7 +76,7 @@ To stop it: `launchctl bootout gui/$(id -u)/local.pressrun.daemon`. On Linux, ru
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE; further words narrow an ambiguous name, e.g. `neon postgres`), `days` (integer, default 180, 1–3650) | Up to 6 quotes from HN comments that name the subject (local archive + one HN Algolia comment search, cached for an hour), archived stories whose title or domain names it, and related papers. States when a source was unavailable |
+| `hn_skeptic_audit` | `subject` (string, required; a name, slug, `http(s)://` URL or CVE; write it with its capitals, `Linear` rather than `linear`; further words narrow an ambiguous name, e.g. `neon postgres`), `days` (integer, default 180, 1–3650) | Up to 6 quotes from HN comments that name the subject (local archive + one HN Algolia comment search, cached for an hour), archived stories whose title or domain names it, and related papers. States when a source was unavailable |
 | `hn_recent_radar` | `topic` (string, optional), `kind` (`all` · `show` · `papers` · `ratioed`, default `all`), `days` (integer, default 14, 1–365) | Recent Show HN launches, ratioed threads and Daily Papers (open-source repos first) |
 
 Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`, they fetch missing or expired data from upstream on demand, and they say so when a refresh failed.
@@ -85,7 +92,7 @@ Both tools return Markdown. Unless the server runs with `pressrun mcp --offline`
 | Config file (optional) | `~/.config/pressrun/config.toml` | `--config` |
 | Daemon logs | `~/Library/Logs/pressrun/` (macOS) · `<data_dir>/logs/` (Linux) | |
 
-Start from [`config.example.toml`](config.example.toml). A leading `~/` is expanded in config values and CLI paths. `PRESSRUN_BASE_URL`, `PRESSRUN_ALGOLIA_URL` and `PRESSRUN_USER_AGENT` override the matching config keys.
+Start from [`config.example.toml`](config.example.toml). A leading `~/` is expanded in config values and CLI paths. `PRESSRUN_BASE_URL`, `PRESSRUN_ALGOLIA_URL` and `PRESSRUN_USER_AGENT` override the matching config keys. An HTTP proxy in `HTTPS_PROXY` or `ALL_PROXY` is used when pressrun runs in a terminal; the macOS background service does not see variables set in your shell.
 
 **Reading in Obsidian:** point `briefings_dir` at a folder inside your vault:
 
@@ -112,7 +119,7 @@ base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true            # Read HN comments through Algolia: `audit`, and ticked stories without a translation
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.2.0 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.2.1 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36

@@ -160,7 +160,10 @@ fn code_span_len(s: &str, run: usize) -> Option<usize> {
         let closing = s[at..].len() - s[at..].trim_start_matches('`').len();
         at += closing;
         if closing == run {
-            return Some(at);
+            // A code span ends with its paragraph; only a fence may contain blank lines.
+            let blank = |l: &str| l.trim_matches([' ', '\t', '>']).is_empty();
+            let spans_blank_line = run < 3 && s[..at].lines().any(blank);
+            return (!spans_blank_line).then_some(at);
         }
     }
 }
@@ -320,10 +323,25 @@ fn apply_checkbox_text_to_store(
                         algolia_up = false;
                     }
                 }
+                if !algolia_up {
+                    keep_waiting_for_originals(store, id)?;
+                }
             }
         }
     }
     Ok(hydrated_count)
+}
+
+/// The originals are all that a story without a translation will ever show, so one that HN Algolia
+/// could not answer for is not given up yet: it gets another try tomorrow.
+fn keep_waiting_for_originals(store: &Store, id: i64) -> Result<()> {
+    if store
+        .get_story(id)?
+        .is_some_and(|s| s.translation_given_up())
+    {
+        store.record_story_404_backoff(id, 86_400, Utc::now().timestamp())?;
+    }
+    Ok(())
 }
 
 /// Fetches untranslated comments for a story Zeli has not translated yet, and again every few hours
@@ -428,8 +446,11 @@ pub fn hydrate_pending_checked_stories(
                 }
             }
         }
+        if !algolia_up {
+            keep_waiting_for_originals(store, id)?;
+        }
         if let Some(story) = store.get_story(id)? {
-            if has_news || story.comments_md.is_some() {
+            if has_news || story.translation_given_up() || story.comments_md.is_some() {
                 changed.push(story.first_seen_date);
             }
         }
@@ -454,29 +475,40 @@ pub fn reconcile_saved_bookmarks_at(
     base_url: &str,
     guard: &mut SelfWriteGuard,
 ) -> Result<bool> {
-    let mut ingested = false;
-    let file_existed = match fs::read_to_string(saved_path) {
-        Ok(existing) => {
-            if !guard.is_self_write(saved_path, &existing) {
-                let (checked, unchecked) = parse_checkbox_states(&existing);
-                for id in unchecked {
-                    store.set_bookmarked(id, false)?;
-                }
-                for id in checked {
-                    store.set_bookmarked(id, true)?;
-                }
-                ingested = true;
-            }
-            true
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(PressrunError::at(saved_path)(e)),
+    let read = || match fs::read_to_string(saved_path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(PressrunError::at(saved_path)(e)),
     };
+    let mut ingested = false;
+    let mut current = read()?;
+    loop {
+        if let Some(existing) = current
+            .as_deref()
+            .filter(|text| !guard.is_self_write(saved_path, text))
+        {
+            let (checked, unchecked) = parse_checkbox_states(existing);
+            for id in unchecked {
+                store.set_bookmarked(id, false)?;
+            }
+            for id in checked {
+                store.set_bookmarked(id, true)?;
+            }
+            ingested = true;
+        }
 
-    let bookmarked = store.list_bookmarked_stories()?;
-    if !bookmarked.is_empty() || file_existed {
+        let bookmarked = store.list_bookmarked_stories()?;
+        if bookmarked.is_empty() && current.is_none() {
+            break;
+        }
         let md = render_saved_bookmarks_markdown(&bookmarked, base_url);
-        atomic_write_if_changed(saved_path, &md, guard)?;
+        // Drawing a long ledger takes a moment: an edit saved meanwhile must not be overwritten.
+        let latest = read()?;
+        if latest == current {
+            atomic_write_if_changed(saved_path, &md, guard)?;
+            break;
+        }
+        current = latest;
     }
     Ok(ingested)
 }
@@ -889,8 +921,13 @@ pub fn render_saved_bookmarks_markdown(stories: &[StoryRecord], base_url: &str) 
             out.push_str(escape_html_tags(&enriched).trim_end());
             out.push_str("\n\n</details>\n\n");
         } else if let Some(ref originals) = s.original_comments_md {
+            let note = if s.translation_given_up() {
+                "Zeli 没有译文"
+            } else {
+                "译文就绪后自动替换"
+            };
             out.push_str(&format!(
-                "<details>\n<summary>HN 原文评论（译文就绪后自动替换 · via HN Algolia）</summary>\n\n{}\n\n</details>\n\n",
+                "<details>\n<summary>HN 原文评论（{note} · via HN Algolia）</summary>\n\n{}\n\n</details>\n\n",
                 escape_html_tags(originals)
             ));
         }
@@ -981,10 +1018,17 @@ fn render_story_block(
             out.push_str(&escape_html_tags(c_md));
             out.push('\n');
         } else if let Some(originals) = originals {
+            let note = if s.translation_given_up() {
+                "Zeli 没有翻译这篇的评论，以下是回复最多的几条原文。"
+            } else {
+                "译文还没就绪，先看回复最多的几条原文。保持勾选，译文就绪后自动替换。"
+            };
             out.push_str(&format!(
-                "*（译文还没就绪，先看回复最多的几条原文。保持勾选，译文就绪后自动替换。）*\n\n{}\n",
+                "*（{note}）*\n\n{}\n",
                 escape_html_tags(originals)
             ));
+        } else if s.translation_given_up() {
+            out.push_str("*（Zeli 没有翻译这篇的评论。可点击上方 HN 讨论查看原帖。）*\n");
         } else {
             // `DigestOnly` means Zeli's story page was never received (404, or the fetch failed).
             let why = if s.hydration_state == HydrationState::DigestOnly {

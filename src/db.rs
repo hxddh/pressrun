@@ -60,6 +60,11 @@ pub struct StoryRecord {
 }
 
 impl StoryRecord {
+    /// Zeli had two weeks to translate the comments and did not.
+    pub fn translation_given_up(&self) -> bool {
+        self.comments_md.is_none() && self.next_retry_at == NEVER
+    }
+
     pub fn controversy_ratio(&self) -> f64 {
         (self.comments_count as f64) / (self.score.max(15) as f64)
     }
@@ -148,6 +153,23 @@ const STORY_SELECT_COLS: &str =
 
 /// `algolia_cache` keys of untranslated thread comments: this prefix plus the story id.
 const THREAD_KEY: &str = "thread-v1::";
+
+/// `next_retry_at` of a story whose translation is no longer expected.
+const NEVER: i64 = i64::MAX;
+
+/// When to look again for a missing translation. Most arrive within two days and some never do, so
+/// the checks become daily after three days and end after two weeks.
+fn next_translation_check(edition: &str, soon_secs: i64, now_ts: i64) -> i64 {
+    let day_start = NaiveDate::parse_from_str(edition, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map_or(now_ts, |t| t.and_utc().timestamp());
+    match (now_ts - day_start) / 86_400 {
+        ..=2 => now_ts + soon_secs,
+        3..=13 => now_ts + 86_400,
+        _ => NEVER,
+    }
+}
 
 pub struct Store {
     conn: Connection,
@@ -668,15 +690,8 @@ impl Store {
         mature_hours: i64,
         now_ts: i64,
     ) -> Result<HydrationState> {
-        let existing_ts: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT submitted_ts FROM stories WHERE id = ?1",
-                params![detail.id],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten();
+        let existing = self.get_story(detail.id)?;
+        let existing_ts = existing.as_ref().and_then(|s| s.submitted_ts);
 
         let has_comments = detail.comments_md.is_some();
         let is_mature = is_story_mature(
@@ -692,13 +707,20 @@ impl Store {
             HydrationState::SummaryReady
         };
 
-        // Without comments the story stays due, but queues behind those that have waited longer.
-        let retry_at = if has_comments { now_ts + 900 } else { now_ts };
-
         let fallback_date = detail
             .submitted_date
             .clone()
             .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+
+        // Without comments the story stays due, but queues behind those that have waited longer.
+        let retry_at = if has_comments {
+            now_ts + 900
+        } else {
+            let edition = existing
+                .as_ref()
+                .map_or(&fallback_date, |s| &s.first_seen_date);
+            next_translation_check(edition, 0, now_ts)
+        };
 
         self.conn.execute(
             "INSERT INTO stories (
@@ -763,10 +785,23 @@ impl Store {
             } else {
                 story.hydration_state as i64
             };
+            let retry_at = if story.comments_md.is_some() {
+                now_ts + 900
+            } else {
+                next_translation_check(&story.first_seen_date, 900, now_ts)
+            };
             self.conn.execute(
                 "UPDATE stories SET hydration_state = ?2, next_retry_at = ?3, updated_at = ?4 WHERE id = ?1",
-                params![id, new_state, now_ts + 900, now_ts],
+                params![id, new_state, retry_at, now_ts],
             )?;
+        }
+        Ok(())
+    }
+
+    pub fn record_story_not_found(&self, id: i64, now_ts: i64) -> Result<()> {
+        if let Some(story) = self.get_story(id)? {
+            let retry_at = next_translation_check(&story.first_seen_date, 900, now_ts);
+            self.record_story_404_backoff(id, retry_at - now_ts, now_ts)?;
         }
         Ok(())
     }
@@ -933,12 +968,13 @@ impl Store {
         self.save_algolia_cache(&format!("{THREAD_KEY}{id}"), &md, now_ts)
     }
 
-    /// Ticked stories that have no translated comments yet.
+    /// Ticked stories that have no translated comments yet but may still get them.
     pub fn count_waiting_stories(&self) -> Result<i64> {
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM stories WHERE user_checked = 1 AND comments_md IS NULL",
-                [],
+                "SELECT COUNT(*) FROM stories
+                 WHERE user_checked = 1 AND comments_md IS NULL AND next_retry_at < ?1",
+                [NEVER],
                 |r| r.get(0),
             )
             .map_err(Into::into)

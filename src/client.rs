@@ -64,13 +64,17 @@ impl ZeliClient {
         let sync_ms = cfg.sync_timeout_ms.max(500);
         let fast_ms = cfg.mcp_hydration_timeout_ms.max(250);
 
-        let sync_agent = ureq::AgentBuilder::new()
+        let builder = || match proxy_from_env().filter(|_| cfg.base_url.starts_with("https://")) {
+            Some(proxy) => ureq::AgentBuilder::new().proxy(proxy),
+            None => ureq::AgentBuilder::new(),
+        };
+        let sync_agent = builder()
             .timeout_connect(Duration::from_millis(sync_ms))
             .timeout_read(Duration::from_millis(sync_ms))
             .timeout(Duration::from_millis(sync_ms.saturating_add(500)))
             .build();
 
-        let fast_agent = ureq::AgentBuilder::new()
+        let fast_agent = builder()
             .timeout_connect(Duration::from_millis(fast_ms))
             .timeout_read(Duration::from_millis(fast_ms))
             .timeout(Duration::from_millis(fast_ms.saturating_add(400)))
@@ -435,7 +439,7 @@ impl ZeliClient {
                     .unwrap_or(HydrationState::DigestOnly))
             }
             FetchOutcome::NotFound => {
-                store.record_story_404_backoff(story_id, 900, now_ts)?;
+                store.record_story_not_found(story_id, now_ts)?;
                 Ok(existing
                     .map(|s| s.hydration_state)
                     .unwrap_or(HydrationState::DigestOnly))
@@ -456,6 +460,16 @@ impl RadarFeeds {
         show: true,
         papers: true,
     };
+}
+
+/// The HTTP proxy for `https://` requests. `ureq` would try `ALL_PROXY` first, which is often a
+/// `socks5://` address it cannot use next to a working `HTTPS_PROXY`.
+fn proxy_from_env() -> Option<ureq::Proxy> {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter(|url| url.starts_with("http://") || (!url.is_empty() && !url.contains("://")))
+        .find_map(|url| ureq::Proxy::new(url).ok())
 }
 
 fn days_before_today(n: i64) -> String {
