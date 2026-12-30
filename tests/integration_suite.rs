@@ -49,7 +49,7 @@ fn test_config(tmp: &TempDir, base_url: &str) -> AppConfig {
         algolia_base_url: base_url.to_string(),
         algolia_fallback: false,
         include_papers_in_briefing: true,
-        user_agent: "pressrun-test/1.2.1 (+local-suite)".to_string(),
+        user_agent: "pressrun-test/1.2.2 (+local-suite)".to_string(),
         data_dir: tmp.path().join("data"),
         briefings_dir: tmp.path().join("briefings"),
         mcp_hydration_timeout_ms: 2_000,
@@ -3856,10 +3856,21 @@ fn v100_install_launchd_replaces_the_running_agent() {
 }
 
 /// Seeds a past day with two stories and writes its archive file, as a sync would.
-fn seed_edition(cfg: &AppConfig, store: &Store, age: i64, ids: [i64; 2]) -> (String, PathBuf) {
+fn seed_edition(
+    cfg: &AppConfig,
+    store: &Store,
+    age: i64,
+    ids: impl IntoIterator<Item = i64>,
+) -> (String, PathBuf) {
     let day = days_ago(age);
     let now_ts = Utc::now().timestamp();
-    let entries = [entry(ids[0], 1, "一", "甲"), entry(ids[1], 2, "二", "乙")];
+    let names = "一二三四五六七八九十"
+        .chars()
+        .zip("甲乙丙丁戊己庚辛壬癸".chars());
+    let entries: Vec<_> = (1..)
+        .zip(ids.into_iter().zip(names))
+        .map(|(rank, (id, (title, text)))| entry(id, rank, &title.to_string(), &text.to_string()))
+        .collect();
     store
         .ingest_digest_entries(&day, "zh", &entries, 1, now_ts)
         .unwrap();
@@ -4105,19 +4116,21 @@ fn v120_disabled_or_unreachable_algolia_leaves_the_plain_placeholder() {
         let mut cfg = test_config(&tmp, &addr);
         cfg.algolia_fallback = enabled;
         let store = Store::open(&cfg.db_path()).unwrap();
-        let (day, archive) = seed_edition(&cfg, &store, 1, [71, 72]);
-        toggle(&archive, 71, " ", "x");
-        toggle(&archive, 72, " ", "x");
+        let (day, archive) = seed_edition(&cfg, &store, 1, 71..=80);
+        for id in 71..=80 {
+            toggle(&archive, id, " ", "x");
+        }
         let client = ZeliClient::new(&cfg).unwrap();
         let mut guard = SelfWriteGuard::new();
         reconcile_briefing_file(&store, Some(&client), &cfg, &day, &archive, &mut guard).unwrap();
         let md = fs::read_to_string(&archive).unwrap();
-        assert_eq!(md.matches("尚未取到该帖的 Zeli 详情页").count(), 2, "{md}");
+        assert_eq!(md.matches("尚未取到该帖的 Zeli 详情页").count(), 10, "{md}");
         drop(client);
-        // One failure is enough to stop asking for the rest of the batch.
+        // After a failure only the requests already under way finish, however long the batch is.
         let asked = handle.join().unwrap();
         let algolia = asked.iter().filter(|u| u.contains("/items/")).count();
-        assert_eq!(algolia, usize::from(enabled), "{asked:?}");
+        let expected = if enabled { 1..=4 } else { 0..=0 };
+        assert!(expected.contains(&algolia), "{asked:?}");
     }
 }
 
@@ -4535,4 +4548,168 @@ fn v121_a_tick_made_while_pressrun_starts_is_not_missed() {
     ticker.join().unwrap();
     assert!(saved(), "{log}");
     handle.join().unwrap();
+}
+
+/// Story pages take `delay` to arrive. Returns how many were in flight at once at most, and whether
+/// `saved_md` already listed each story when it was asked for.
+fn spawn_slow_story_server(
+    ids: Vec<i64>,
+    saved_md: PathBuf,
+    delay: Duration,
+) -> (String, thread::JoinHandle<(usize, bool)>) {
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let handle = thread::spawn(move || {
+        let (in_flight, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut saved_first = true;
+        thread::scope(|scope| {
+            while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(3)) {
+                let (in_flight, most) = (&in_flight, &most);
+                if req.url().starts_with("/digest/latest.md") {
+                    let _ = req.respond(Response::from_string(digest_md(&days_ago(0), &ids)));
+                    continue;
+                }
+                if !req.url().contains("/story/") {
+                    let _ = req.respond(Response::from_string("no").with_status_code(404));
+                    continue;
+                }
+                let saved = fs::read_to_string(&saved_md).unwrap_or_default();
+                saved_first &= ids
+                    .iter()
+                    .filter(|id| req.url().contains(&format!("/{id}.md")))
+                    .all(|id| saved.contains(&format!("#hn-{id}")));
+                most.fetch_max(
+                    in_flight.fetch_add(1, Ordering::SeqCst) + 1,
+                    Ordering::SeqCst,
+                );
+                scope.spawn(move || {
+                    thread::sleep(delay);
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = req.respond(Response::from_string("no").with_status_code(404));
+                });
+            }
+        });
+        (most.into_inner(), saved_first)
+    });
+    (addr, handle)
+}
+
+fn tick_all(path: &Path, ids: &[i64]) {
+    let mut md = fs::read_to_string(path).unwrap();
+    for id in ids {
+        md = md.replace(
+            &format!("- [ ] 展开社区高赞长评 #hn-{id}\n"),
+            &format!("- [x] 展开社区高赞长评 #hn-{id}\n"),
+        );
+    }
+    fs::write(path, md).unwrap();
+}
+
+#[test]
+fn v122_several_ticks_are_saved_first_and_fetched_together() {
+    let tmp = TempDir::new().unwrap();
+    let ids: Vec<i64> = (41..49).collect();
+    let saved_md = test_config(&tmp, "http://127.0.0.1:9").saved_md_path();
+    let (addr, handle) =
+        spawn_slow_story_server(ids.clone(), saved_md.clone(), Duration::from_millis(300));
+    let mut cfg = test_config(&tmp, &addr);
+    cfg.algolia_fallback = false;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let client = ZeliClient::new(&cfg).unwrap();
+    let mut guard = SelfWriteGuard::new();
+    let today = days_ago(0);
+    client.sync_day(&store, &cfg, None, false).unwrap();
+    let stories = store.list_stories_for_date(&today).unwrap();
+    let md = render_briefing_markdown(&today, &stories, &cfg.triage, &cfg.base_url);
+    fs::create_dir_all(&cfg.briefings_dir).unwrap();
+    fs::write(cfg.today_md_path(), md).unwrap();
+    tick_all(&cfg.today_md_path(), &ids[..1]);
+    // The others are ticked while the first one is being downloaded.
+    let (path, others) = (cfg.today_md_path(), ids[1..].to_vec());
+    let ticker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        tick_all(&path, &others);
+    });
+    reconcile_briefing_file(
+        &store,
+        Some(&client),
+        &cfg,
+        &today,
+        &cfg.today_md_path(),
+        &mut guard,
+    )
+    .unwrap();
+    ticker.join().unwrap();
+    let (most, saved_first) = handle.join().unwrap();
+    assert!((2..=4).contains(&most), "{most} requests at once");
+    assert!(saved_first, "saved.md waited for the network");
+}
+
+#[test]
+fn v122_ctrl_c_starts_no_further_downloads() {
+    let tmp = TempDir::new().unwrap();
+    let ids: Vec<i64> = (41..49).collect();
+    let cfg_path = write_cli_config(&tmp, "http://127.0.0.1:9", 0);
+    let cfg = AppConfig::load(Some(&cfg_path)).unwrap();
+    let (addr, _) =
+        spawn_slow_story_server(ids.clone(), cfg.saved_md_path(), Duration::from_secs(2));
+    let toml = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("http://127.0.0.1:9", &addr);
+    fs::write(&cfg_path, toml).unwrap();
+
+    let mut ticked = false;
+    let mut saved_at = None;
+    let log = run_bare_until(&tmp, &cfg_path, || {
+        if !ticked && cfg.today_md_path().exists() {
+            tick_all(&cfg.today_md_path(), &ids);
+            ticked = true;
+        }
+        if saved_at.is_none() && cfg.saved_md_path().exists() {
+            // The first four downloads are under way; the other four would take two more seconds.
+            thread::sleep(Duration::from_millis(500));
+            saved_at = Some(Instant::now());
+        }
+        saved_at.is_some()
+    });
+    let waited = saved_at.expect(&log).elapsed();
+    assert!(
+        waited < Duration::from_secs(3),
+        "exit took {waited:?}: {log}"
+    );
+}
+
+#[test]
+fn v122_a_slow_algolia_does_not_hold_up_ticks() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", server.server_addr().to_ip().unwrap());
+    // Zeli has no story page yet; Algolia accepts requests and never answers.
+    let _server = thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok(req) = server.recv() {
+            if req.url().contains("/items/") {
+                held.push(req);
+            } else {
+                let _ = req.respond(Response::from_string("no").with_status_code(404));
+            }
+        }
+    });
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp, &addr);
+    cfg.algolia_fallback = true;
+    cfg.algolia_base_url = addr.clone();
+    cfg.sync_timeout_ms = 15_000;
+    let store = Store::open(&cfg.db_path()).unwrap();
+    let (day, archive) = seed_edition(&cfg, &store, 1, 71..=80);
+    for id in 71..=80 {
+        toggle(&archive, id, " ", "x");
+    }
+    let client = ZeliClient::new(&cfg).unwrap();
+    let mut guard = SelfWriteGuard::new();
+    let started = Instant::now();
+    reconcile_briefing_file(&store, Some(&client), &cfg, &day, &archive, &mut guard).unwrap();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+    let md = fs::read_to_string(&archive).unwrap();
+    assert_eq!(md.matches("尚未取到该帖的 Zeli 详情页").count(), 10, "{md}");
 }

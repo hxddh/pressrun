@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -95,7 +97,7 @@ pub fn search_comments(
         algolia_base_url.trim_end_matches('/'),
         percent_encode_query(query.trim()),
     );
-    let resp: SearchResponse = fetch_algolia_json(agent, &url, user_agent)?;
+    let resp: SearchResponse = fetch_algolia_json(agent.get(&url), &url, user_agent)?;
 
     Ok(resp
         .hits
@@ -161,12 +163,14 @@ pub fn fetch_thread_comments(
     algolia_base_url: &str,
     user_agent: &str,
     story_id: i64,
+    timeout: Duration,
 ) -> Result<String> {
     let url = format!(
         "{}/api/v1/items/{story_id}",
         algolia_base_url.trim_end_matches('/')
     );
-    let story: ItemRaw = fetch_algolia_json(agent, &url, user_agent)?;
+    let req = agent.get(&url).timeout(timeout);
+    let story: ItemRaw = fetch_algolia_json(req, &url, user_agent)?;
     let mut comments: Vec<(usize, &str, i64, String)> = story
         .children
         .iter()
@@ -199,12 +203,11 @@ pub fn fetch_thread_comments(
 }
 
 fn fetch_algolia_json<T: for<'de> Deserialize<'de>>(
-    agent: &ureq::Agent,
+    req: ureq::Request,
     url: &str,
     user_agent: &str,
 ) -> Result<T> {
-    let resp = agent
-        .get(url)
+    let resp = req
         .set("User-Agent", user_agent)
         .call()
         .map_err(|e| PressrunError::Http(format!("Algolia request failed on {url}: {e}")))?;

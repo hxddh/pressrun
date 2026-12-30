@@ -32,7 +32,7 @@
 从 [GitHub Releases](https://github.com/hxddh/pressrun/releases) 下载对应平台的压缩包：`aarch64-apple-darwin`（Apple 芯片）、`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`。每个版本都附带 `SHA256SUMS.txt`。Intel Mac 请[用 Cargo 安装](#使用-cargo)。
 
 ```bash
-VERSION=v1.2.1
+VERSION=v1.2.2
 TARGET=aarch64-apple-darwin   # 按你的平台选择
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/pressrun-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/hxddh/pressrun/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -51,7 +51,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # bash 用 ~/.bashrc
 ### 使用 Cargo
 
 ```bash
-cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.1
+cargo install --locked --git https://github.com/hxddh/pressrun --tag v1.2.2
 ```
 
 ## 后台常驻
@@ -119,7 +119,7 @@ base_url = "https://zeli.app"
 algolia_base_url = "https://hn.algolia.com"
 algolia_fallback = true            # Read HN comments through Algolia: `audit`, and ticked stories without a translation
 include_papers_in_briefing = false # Keep today.md pure HN by default; set true to append Daily Papers
-user_agent = "pressrun/1.2.1 (+https://zeli.app/docs)"
+user_agent = "pressrun/1.2.2 (+https://zeli.app/docs)"
 mcp_hydration_timeout_ms = 2500
 sync_timeout_ms = 15000
 mature_hours = 36

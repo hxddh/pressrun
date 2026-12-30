@@ -2,16 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use chrono::{NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::algolia::splice_rebuttal_line_under_first_comment;
-use crate::client::ZeliClient;
+use crate::client::{apply_story_outcome, is_story_due, FetchOutcome, ZeliClient};
 use crate::config::{AppConfig, TriageRules, APP_NAME};
 use crate::daemon::is_shutdown_requested;
 use crate::db::{HydrationState, PaperRecord, Store, StoryRecord, MAX_LOOKBACK_DAYS};
 use crate::error::{PressrunError, Result};
+use crate::parser::parse_story_md;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
@@ -291,45 +294,144 @@ pub fn load_morning_carryover(
     }
 }
 
+/// Records the edits in SQLite and returns the ticked story ids.
+fn record_checkbox_edits(store: &Store, md: &str) -> Result<Vec<i64>> {
+    let (checked, unchecked) = parse_checkbox_edits(md);
+    for id in unchecked {
+        store.set_user_checked(id, false)?;
+    }
+    for id in &checked {
+        store.set_user_checked(*id, true)?;
+    }
+    Ok(checked.into_iter().collect())
+}
+
 fn apply_checkbox_text_to_store(
     store: &Store,
     client: Option<&ZeliClient>,
     cfg: &AppConfig,
     existing_md: &str,
 ) -> Result<usize> {
-    let mut hydrated_count = 0usize;
-    let (checked, unchecked) = parse_checkbox_edits(existing_md);
-    let mut algolia_up = true;
-    for id in unchecked {
-        store.set_user_checked(id, false)?;
+    let checked = record_checkbox_edits(store, existing_md)?;
+    let Some(client) = client else {
+        return Ok(0);
+    };
+    let fetched = fetch_comments(
+        store,
+        client,
+        cfg,
+        &checked,
+        cfg.sync_timeout_ms.min(TICK_ALGOLIA_TIMEOUT_MS),
+    )?;
+    Ok(fetched.iter().filter(|f| f.zeli_answered).count())
+}
+
+/// Stories whose comments are fetched at the same time.
+const PARALLEL_FETCHES: usize = 4;
+
+/// HN Algolia usually answers within seconds, but at times takes far longer. The next tick should not
+/// have to wait for that: later syncs try again with more patience.
+const TICK_ALGOLIA_TIMEOUT_MS: u64 = 5_000;
+
+struct CommentsFetched {
+    id: i64,
+    zeli_answered: bool,
+    new_originals: bool,
+}
+
+/// Asks Zeli for the translated comments of `ids` and, while there are none, HN Algolia for the
+/// original ones. Stories that a shutdown left out are missing from the answer.
+fn fetch_comments(
+    store: &Store,
+    client: &ZeliClient,
+    cfg: &AppConfig,
+    ids: &[i64],
+    algolia_timeout_ms: u64,
+) -> Result<Vec<CommentsFetched>> {
+    if is_shutdown_requested() {
+        return Ok(Vec::new());
     }
-    for id in checked {
-        store.set_user_checked(id, true)?;
-        // Checkbox state is always recorded; only the network hydration stops on shutdown.
-        if let Some(cli) = client.filter(|_| !is_shutdown_requested()) {
-            if let Some(rec) = store.get_story(id)? {
-                let needs_hydration =
-                    rec.comments_md.is_none() && rec.hydration_state != HydrationState::Sealed;
-                if needs_hydration
-                    && cli
-                        .hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false)
-                        .is_ok()
-                {
-                    hydrated_count += 1;
-                }
-                if algolia_up {
-                    if let Err(e) = refresh_original_comments(store, cli, cfg, id) {
-                        eprintln!("[{APP_NAME}] HN comments warning: {e}");
-                        algolia_up = false;
-                    }
-                }
-                if !algolia_up {
-                    keep_waiting_for_originals(store, id)?;
-                }
-            }
+    let mut waiting = Vec::new();
+    for id in ids {
+        waiting.extend(store.get_story(*id)?.filter(|s| s.comments_md.is_none()));
+    }
+    let jobs: Vec<(StoryRecord, bool)> = waiting
+        .into_iter()
+        .map(|s| {
+            let wants_originals = originals_due(store, cfg, &s);
+            (s, wants_originals)
+        })
+        .collect();
+
+    // One failure is enough to leave Algolia alone for the rest of the batch.
+    let algolia_up = AtomicBool::new(true);
+    let fetch = |(story, wants_originals): &(StoryRecord, bool)| {
+        let zeli = is_story_due(story)
+            .then(|| client.fetch_story(story.id, story.etag.as_deref(), cfg.sync_timeout_ms));
+        let translated = matches!(&zeli, Some(Ok(FetchOutcome::Ok { body, .. }))
+            if parse_story_md(body).is_ok_and(|d| d.comments_md.is_some()));
+        let originals = (*wants_originals && !translated && algolia_up.load(Ordering::SeqCst))
+            .then(|| client.fetch_original_comments(cfg, story.id, algolia_timeout_ms));
+        if matches!(originals, Some(Err(_))) {
+            algolia_up.store(false, Ordering::SeqCst);
         }
+        (zeli, originals)
+    };
+    let next = AtomicUsize::new(0);
+    // Leaves the remaining stories for the next start once a shutdown is requested.
+    let worker = || {
+        let mut answers = Vec::new();
+        while let Some(job) = jobs
+            .get(next.fetch_add(1, Ordering::SeqCst))
+            .filter(|_| !is_shutdown_requested())
+        {
+            answers.push((job, fetch(job)));
+        }
+        answers
+    };
+    let answers: Vec<_> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..PARALLEL_FETCHES.min(jobs.len()))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("a fetch thread panicked"))
+            .collect()
+    });
+
+    let mut fetched = Vec::new();
+    let mut warned = false;
+    for ((story, wants_originals), (zeli, originals)) in answers {
+        let id = story.id;
+        let zeli_answered = match zeli {
+            Some(outcome) => outcome
+                .and_then(|o| apply_story_outcome(store, id, o, cfg.mature_hours))
+                .is_ok(),
+            None => true,
+        };
+        let mut new_originals = false;
+        let untranslated = store
+            .get_story(id)?
+            .is_some_and(|s| s.comments_md.is_none());
+        match originals {
+            Some(Ok(md)) if untranslated => new_originals = save_originals(store, id, md)?,
+            Some(Err(e)) => {
+                if !warned && !is_shutdown_requested() {
+                    eprintln!("[{APP_NAME}] HN comments warning: {e}");
+                    warned = true;
+                }
+                keep_waiting_for_originals(store, id)?;
+            }
+            None if *wants_originals => keep_waiting_for_originals(store, id)?,
+            _ => {}
+        }
+        fetched.push(CommentsFetched {
+            id,
+            zeli_answered,
+            new_originals,
+        });
     }
-    Ok(hydrated_count)
+    Ok(fetched)
 }
 
 /// The originals are all that a story without a translation will ever show, so one that HN Algolia
@@ -344,53 +446,55 @@ fn keep_waiting_for_originals(store: &Store, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Fetches untranslated comments for a story Zeli has not translated yet, and again every few hours
-/// while the thread is young. Returns whether there is something new to show.
-fn refresh_original_comments(
-    store: &Store,
-    client: &ZeliClient,
-    cfg: &AppConfig,
-    id: i64,
-) -> Result<bool> {
-    let Some(story) = store.get_story(id)?.filter(|s| s.comments_md.is_none()) else {
-        return Ok(false);
-    };
-    let now_ts = Utc::now().timestamp();
-    let cached = store.original_comments(id);
+/// Whether to fetch untranslated comments for a story Zeli has not translated yet: once, and again
+/// every few hours while the thread is young.
+fn originals_due(store: &Store, cfg: &AppConfig, story: &StoryRecord) -> bool {
     let two_days_ago = (Utc::now().date_naive() - chrono::Duration::days(2)).to_string();
-    let is_current = cached.as_ref().is_some_and(|(_, fetched_at)| {
-        now_ts - fetched_at < ORIGINALS_TTL_SECS || story.first_seen_date < two_days_ago
-    });
-    if !cfg.algolia_fallback || is_current || is_shutdown_requested() {
-        return Ok(false);
-    }
-    let md = client.fetch_original_comments(cfg, id)?;
+    let is_current = store
+        .original_comments(story.id)
+        .is_some_and(|(_, fetched_at)| {
+            Utc::now().timestamp() - fetched_at < ORIGINALS_TTL_SECS
+                || story.first_seen_date < two_days_ago
+        });
+    cfg.algolia_fallback && !is_current
+}
+
+/// Returns whether there is something new to show.
+fn save_originals(store: &Store, id: i64, md: String) -> Result<bool> {
     // A thread does not lose its comments: keep what is there if a later answer comes back empty.
-    let old = cached.map(|(md, _)| md).unwrap_or_default();
+    let old = store
+        .original_comments(id)
+        .map(|(md, _)| md)
+        .unwrap_or_default();
     let md = if md.is_empty() { old.clone() } else { md };
-    store.save_original_comments(id, &md, now_ts)?;
+    store.save_original_comments(id, &md, Utc::now().timestamp())?;
     Ok(md != old)
 }
 
 /// Applies `existing_md`, then re-reads the file: hydrating a story can take seconds, and boxes the
 /// user ticks meanwhile must be applied (and hydrated) too instead of being overwritten by the next
-/// render. Returns the text the store now reflects and the number of hydrated stories.
+/// render. With `saved_guard`, `saved.md` lists new ticks before their comments are downloaded.
+/// Returns the text the store now reflects and the number of hydrated stories.
 fn apply_checkboxes_until_stable(
     store: &Store,
     client: Option<&ZeliClient>,
     cfg: &AppConfig,
     md_path: &Path,
     existing_md: String,
+    mut saved_guard: Option<&mut SelfWriteGuard>,
 ) -> Result<(String, usize)> {
     let mut applied = existing_md;
-    let mut hydrated = apply_checkbox_text_to_store(store, client, cfg, &applied)?;
+    let mut hydrated = 0;
     loop {
-        let current = match fs::read_to_string(md_path) {
+        if let Some(guard) = saved_guard.as_deref_mut() {
+            record_checkbox_edits(store, &applied)?;
+            let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
+        }
+        hydrated += apply_checkbox_text_to_store(store, client, cfg, &applied)?;
+        applied = match fs::read_to_string(md_path) {
             Ok(s) if s != applied => s,
             _ => return Ok((applied, hydrated)),
         };
-        hydrated += apply_checkbox_text_to_store(store, client, cfg, &current)?;
-        applied = current;
     }
 }
 
@@ -411,7 +515,7 @@ pub fn ingest_briefing_checkboxes_only(
     if guard.is_self_write(md_path, &existing) {
         return Ok(0);
     }
-    Ok(apply_checkboxes_until_stable(store, client, cfg, md_path, existing)?.1)
+    Ok(apply_checkboxes_until_stable(store, client, cfg, md_path, existing, None)?.1)
 }
 
 /// Automatically retries comment hydration on previously checked (`user_checked = 1`) stories whose
@@ -426,31 +530,14 @@ pub fn hydrate_pending_checked_stories(
     let now_ts = Utc::now().timestamp();
     let pending_ids = store.list_pending_checked_story_ids(now_ts, 10)?;
     let mut changed = Vec::new();
-    let mut algolia_up = true;
-    for id in pending_ids {
-        if is_shutdown_requested() {
-            break;
-        }
-        let fetched = client.hydrate_story(store, id, cfg.sync_timeout_ms, cfg.mature_hours, false);
-        if fetched.is_err() {
+    for fetched in fetch_comments(store, client, cfg, &pending_ids, cfg.sync_timeout_ms)? {
+        if !fetched.zeli_answered {
             // Due again at once, but behind the stories that have waited longer.
-            store.record_story_404_backoff(id, 0, Utc::now().timestamp())?;
+            store.record_story_404_backoff(fetched.id, 0, Utc::now().timestamp())?;
         }
-        let mut has_news = false;
-        if algolia_up {
-            match refresh_original_comments(store, client, cfg, id) {
-                Ok(new) => has_news = new,
-                Err(e) => {
-                    eprintln!("[{APP_NAME}] HN comments warning: {e}");
-                    algolia_up = false;
-                }
-            }
-        }
-        if !algolia_up {
-            keep_waiting_for_originals(store, id)?;
-        }
-        if let Some(story) = store.get_story(id)? {
-            if has_news || story.translation_given_up() || story.comments_md.is_some() {
+        if let Some(story) = store.get_story(fetched.id)? {
+            if fetched.new_originals || story.translation_given_up() || story.comments_md.is_some()
+            {
                 changed.push(story.first_seen_date);
             }
         }
@@ -553,7 +640,7 @@ pub fn reconcile_briefing_file(
     }
 
     let (applied, hydrated_count) =
-        apply_checkboxes_until_stable(store, client, cfg, md_path, existing)?;
+        apply_checkboxes_until_stable(store, client, cfg, md_path, existing, Some(guard))?;
     let effective_date =
         parse_briefing_header_date(&applied).unwrap_or_else(|| fallback_date.to_string());
     let _ = reconcile_saved_bookmarks_file(store, cfg, guard);
