@@ -323,10 +323,25 @@ fn apply_checkbox_text_to_store(
                         algolia_up = false;
                     }
                 }
+                if !algolia_up {
+                    keep_waiting_for_originals(store, id)?;
+                }
             }
         }
     }
     Ok(hydrated_count)
+}
+
+/// The originals are all that a story without a translation will ever show, so one that HN Algolia
+/// could not answer for is not given up yet: it gets another try tomorrow.
+fn keep_waiting_for_originals(store: &Store, id: i64) -> Result<()> {
+    if store
+        .get_story(id)?
+        .is_some_and(|s| s.translation_given_up())
+    {
+        store.record_story_404_backoff(id, 86_400, Utc::now().timestamp())?;
+    }
+    Ok(())
 }
 
 /// Fetches untranslated comments for a story Zeli has not translated yet, and again every few hours
@@ -431,12 +446,11 @@ pub fn hydrate_pending_checked_stories(
                 }
             }
         }
+        if !algolia_up {
+            keep_waiting_for_originals(store, id)?;
+        }
         if let Some(story) = store.get_story(id)? {
-            let given_up = story.translation_given_up();
-            if given_up && !algolia_up {
-                // The originals are all this story will ever show: try once more tomorrow.
-                store.record_story_404_backoff(id, 86_400, now_ts)?;
-            } else if has_news || given_up || story.comments_md.is_some() {
+            if has_news || story.translation_given_up() || story.comments_md.is_some() {
                 changed.push(story.first_seen_date);
             }
         }

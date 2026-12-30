@@ -4381,25 +4381,34 @@ fn v121_stories_never_translated_stop_waiting() {
 
 #[test]
 fn v121_giving_up_waits_for_the_original_comments() {
-    let page = story_page(71, "")
-        .split("## HN")
-        .next()
-        .unwrap()
-        .to_string();
-    let (addr, handle) = spawn_route_server(vec![("/zh/story/71.md".into(), page)]);
+    let page = |id: i64| {
+        let md = story_page(id, "")
+            .split("## HN")
+            .next()
+            .unwrap()
+            .to_string();
+        (format!("/zh/story/{id}.md"), md)
+    };
+    let (addr, handle) = spawn_route_server(vec![page(71), page(72)]);
     let tmp = TempDir::new().unwrap();
     let mut cfg = test_config(&tmp, &addr);
     cfg.algolia_fallback = true;
     let store = Store::open(&cfg.db_path()).unwrap();
-    seed_edition(&cfg, &store, 20, [71, 72]);
+    let (day, archive) = seed_edition(&cfg, &store, 20, [71, 72]);
     store.set_user_checked(71, true).unwrap();
     let client = ZeliClient::new(&cfg).unwrap();
     let changed =
         pressrun::briefing::hydrate_pending_checked_stories(&store, &client, &cfg).unwrap();
     assert!(changed.is_empty(), "{changed:?}");
-    let story = store.get_story(71).unwrap().unwrap();
-    assert!(!story.translation_given_up());
-    assert!(story.next_retry_at > Utc::now().timestamp() + 80_000);
+    // The same when the box is ticked just now.
+    toggle(&archive, 72, " ", "x");
+    let mut guard = SelfWriteGuard::new();
+    reconcile_briefing_file(&store, Some(&client), &cfg, &day, &archive, &mut guard).unwrap();
+    for id in [71, 72] {
+        let story = store.get_story(id).unwrap().unwrap();
+        assert!(!story.translation_given_up(), "{id}");
+        assert!(story.next_retry_at > Utc::now().timestamp() + 80_000);
+    }
     drop(client);
     handle.join().unwrap();
 }
