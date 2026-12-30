@@ -29,7 +29,7 @@ Unticking in `today.md` only folds the comments; unticking in `saved.md` removes
 
 ### Prebuilt binaries (recommended)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`.
+Download the archive for your platform from [GitHub Releases](https://github.com/hxddh/pressrun/releases): `aarch64-apple-darwin` (Apple silicon), `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Each release includes `SHA256SUMS.txt`. On an Intel Mac, build it [with Cargo](#with-cargo).
 
 ```bash
 VERSION=v1.2.1

@@ -4,6 +4,12 @@ All notable changes to `pressrun` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Removed
+
+- Prebuilt binaries for Intel Macs. `cargo install` still works there.
+
 ## [1.2.1] - 2026-12-30
 
 Existing features keep their promises. No new commands, settings or dependencies.
